@@ -1,5 +1,5 @@
 /// Platform interface for CachedNetworkImage
-library cached_network_image_platform_interface_ce;
+library;
 
 import 'dart:async';
 import 'dart:ui' as ui;
