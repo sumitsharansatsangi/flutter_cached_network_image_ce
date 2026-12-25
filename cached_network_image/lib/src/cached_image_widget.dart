@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:cached_network_image_ce/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/widgets.dart';
 import 'package:octo_image/octo_image.dart';
 
@@ -65,10 +65,94 @@ class CachedNetworkImage extends StatefulWidget {
   static set logLevel(CacheManagerLogLevel level) =>
       CacheManager.logLevel = level;
 
+  /// Downloads and caches an image without rendering it.
+  ///
+  /// Use this to warm the cache before the image is needed on screen.
+  /// When [maxWidthDiskCache] or [maxHeightDiskCache] are provided and the
+  /// [cacheManager] supports [ImageCacheManager], the resized variant is
+  /// cached.
+  ///
+  /// Waits for the cache manager to finish refreshing an expired cache
+  /// entry before returning. If the refresh fails and only the stale
+  /// cached file remains, this throws a [StateError] rather than
+  /// returning that stale file as if it were success.
+  ///
+  /// [timeout], if given, is applied between events on the underlying
+  /// stream via [Stream.timeout] and throws a [TimeoutException] when
+  /// exceeded. It unblocks the caller but does not cancel the in-flight
+  /// download.
+  static Future<FileInfo> preCache({
+    required String imageUrl,
+    String? cacheKey,
+    Map<String, String>? headers,
+    BaseCacheManager? cacheManager,
+    int? maxWidthDiskCache,
+    int? maxHeightDiskCache,
+    Duration? timeout,
+  }) async {
+    final cm = _effectiveCacheManager(cacheManager);
+
+    if (cm is! ImageCacheManager &&
+        (maxWidthDiskCache != null || maxHeightDiskCache != null)) {
+      throw ArgumentError(
+        'To resize the image the CacheManager needs to be an '
+        'ImageCacheManager. maxWidthDiskCache and maxHeightDiskCache will '
+        'be ignored when a normal CacheManager is used.',
+      );
+    }
+
+    Stream<FileResponse> stream;
+    if (cm is ImageCacheManager &&
+        (maxWidthDiskCache != null || maxHeightDiskCache != null)) {
+      stream = cm.getImageFile(
+        imageUrl,
+        key: cacheKey,
+        headers: headers,
+        maxWidth: maxWidthDiskCache,
+        maxHeight: maxHeightDiskCache,
+      );
+    } else {
+      stream = cm.getFileStream(
+        imageUrl,
+        key: cacheKey,
+        headers: headers,
+      );
+    }
+    if (timeout != null) {
+      stream = stream.timeout(timeout);
+    }
+
+    // Drain the entire stream and return the last FileInfo. This ensures
+    // that when the cache manager yields a stale entry followed by a
+    // refreshed one, we wait for the refresh to complete.
+    FileInfo? result;
+    await for (final response in stream) {
+      if (response is FileInfo) result = response;
+    }
+    if (result == null) {
+      throw StateError('Cache manager completed without providing a file');
+    }
+    // A successful refresh always yields a FileInfo sourced from the
+    // network (see DefaultCacheManager._downloadFile), so a Cache-sourced
+    // result that is still expired means the refresh silently failed.
+    if (result.source == FileSource.Cache &&
+        result.validTill.isBefore(DateTime.now())) {
+      throw StateError(
+        'preCache failed to refresh $imageUrl: the cache manager only '
+        'returned a stale cached file.',
+      );
+    }
+    return result;
+  }
+
   /// Evict an image from both the disk file based caching system of the
   /// [BaseCacheManager] as the in memory [ImageCache] of the [ImageProvider].
-  /// [url] is used by both the disk and memory cache. The scale is only used
-  /// to clear the image from the [ImageCache].
+  /// [url] is used by both the disk and memory cache. The [cacheKey] and
+  /// [scale] are only used to clear the image from the [ImageCache], and must
+  /// match the ones the widget was rendered with.
+  ///
+  /// [animate] is part of the provider key too, but the caller is not expected
+  /// to know which value the widget used, so both variants are evicted.
   static Future<bool> evictFromCache(
     String url, {
     String? cacheKey,
@@ -76,15 +160,26 @@ class CachedNetworkImage extends StatefulWidget {
     double scale = 1,
     Duration minimumGifFrameDuration = const Duration(milliseconds: 100),
   }) async {
-    final effectiveCacheManager =
-        cacheManager ?? CachedNetworkImageProvider.defaultCacheManager;
+    final effectiveCacheManager = _effectiveCacheManager(cacheManager);
     await effectiveCacheManager.removeFile(cacheKey ?? url);
-    return CachedNetworkImageProvider(
-      url,
-      scale: scale,
-      minimumGifFrameDuration: minimumGifFrameDuration,
-    ).evict();
+    var evicted = false;
+    for (final animate in const [true, false]) {
+      final wasCached = await CachedNetworkImageProvider(
+        url,
+        cacheKey: cacheKey,
+        scale: scale,
+        minimumGifFrameDuration: minimumGifFrameDuration,
+        animate: animate,
+      ).evict();
+      evicted = evicted || wasCached;
+    }
+    return evicted;
   }
+
+  static BaseCacheManager _effectiveCacheManager(
+    BaseCacheManager? cacheManager,
+  ) =>
+      cacheManager ?? CachedNetworkImageProvider.defaultCacheManager;
 
   /// Option to use cacheManager with other settings
   final BaseCacheManager? cacheManager;
@@ -268,6 +363,18 @@ class CachedNetworkImage extends StatefulWidget {
   /// durations are extremely short.
   final Duration minimumGifFrameDuration;
 
+  /// Whether multi-frame images, such as GIFs, play automatically.
+  ///
+  /// When false only the first frame is shown and the image is frozen there.
+  /// Defaults to true.
+  ///
+  /// This is part of the image provider key, so toggling it at runtime
+  /// resolves a different image stream. The widget paints nothing while that
+  /// stream resolves, and which frame it starts on depends on whether its key
+  /// is still held by the [ImageCache]. Wrap the widget in a [TickerMode]
+  /// instead to pause and resume an animation in place.
+  final bool animate;
+
   /// When true (the default), the placeholder and fade-in/out animations are
   /// skipped when the image is already available in the disk cache. This
   /// prevents an unnecessary visual flicker for images that load almost
@@ -316,6 +423,7 @@ class CachedNetworkImage extends StatefulWidget {
     this.imageRenderMethodForWeb = ImageRenderMethodForWeb.HtmlImage,
     this.scale = 1.0,
     this.minimumGifFrameDuration = const Duration(milliseconds: 100),
+    this.animate = true,
     this.disablePlaceholderOnCacheHit = true,
   });
 
@@ -355,15 +463,28 @@ class _CachedNetworkImageState extends State<CachedNetworkImage> {
     final imageConfigChanged = oldWidget.imageUrl != widget.imageUrl ||
         oldWidget.cacheKey != widget.cacheKey ||
         oldWidget.cacheManager != widget.cacheManager ||
-        oldWidget.httpHeaders != widget.httpHeaders ||
+        // `Map` has no value equality, so `!=` here compared identity: a
+        // caller passing `httpHeaders: {...}` as an inline literal (there is
+        // no way to keep that reference stable across rebuilds either) hit
+        // the exact same flicker bug as `errorListener` below (#32), just
+        // through a different field.
+        !mapEquals(oldWidget.httpHeaders, widget.httpHeaders) ||
         oldWidget.maxWidthDiskCache != widget.maxWidthDiskCache ||
         oldWidget.maxHeightDiskCache != widget.maxHeightDiskCache ||
         oldWidget.imageRenderMethodForWeb != widget.imageRenderMethodForWeb ||
         oldWidget.scale != widget.scale ||
         oldWidget.minimumGifFrameDuration != widget.minimumGifFrameDuration ||
-        oldWidget.errorListener != widget.errorListener;
+        oldWidget.animate != widget.animate;
 
-    if (imageConfigChanged) {
+    // `errorListener` is a callback, and most callers pass a new closure on
+    // every build (it can't reasonably be expected to stay identical across
+    // rebuilds). It must not feed into `imageConfigChanged`: doing so made
+    // every unrelated parent rebuild look like the image target changed,
+    // which reset the cache-hit optimistic state below and made the
+    // placeholder/fade flicker on every rebuild while the image was still
+    // loading (see #32). We still refresh the provider so it carries the
+    // latest listener, just without treating it as a "real" config change.
+    if (imageConfigChanged || oldWidget.errorListener != widget.errorListener) {
       _createImageProvider();
     }
 
@@ -391,6 +512,7 @@ class _CachedNetworkImageState extends State<CachedNetworkImage> {
       errorListener: widget.errorListener,
       scale: widget.scale,
       minimumGifFrameDuration: widget.minimumGifFrameDuration,
+      animate: widget.animate,
     );
   }
 

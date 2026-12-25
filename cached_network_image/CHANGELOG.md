@@ -1,3 +1,52 @@
+## [4.14.0] - 2026-12-05
+
+* **Feature:** Added `DefaultCacheManager.getCacheSize()`, which returns the total size in bytes of the images stored in the cache, or `0` when the cache is empty. Flutter's in-memory `ImageCache` is not counted. On IO the sizes are read from the files on disk, so files the OS has already removed are not counted. On Web it counts only images cached through the cache manager (`ImageRenderMethodForWeb.HttpGet`). Requested in issue #83.
+* **Feature:** `DefaultCacheManager` accepts `maxCacheSizeInBytes` to cap the cache by total bytes (#93). Stores that push the cache over the limit evict entries in `cleanupStrategy` order; entries larger than the limit are delivered but not cached. No change when unset.
+* **Feature:** `DefaultCacheManager` now supports access-based retention with `maxIdleDuration`, deferred destructive cleanup with `cleanupOnInitialize: false`, and an idempotent `startCleanup()` gate. Startup cleanup keeps its existing default; runtime capacity sweeps are opt-in through `startCleanup()`. Once enabled, stores above `maxNrOfCacheObjects` schedule a coalesced background sweep, with one retry after temporary handoff protection expires when needed.
+* **Feature:** The web cache manager now records access timestamps and supports the same cleanup strategy, idle-retention, and deferred-cleanup API as native platforms. Legacy web entries without access timestamps are treated as oldest.
+* **Fix:** Single-frame images could report `Decoded image has been disposed` when a listener returned after the last one left during a decode, for example after a cached image was refreshed from the network. `MultiImageStreamCompleter` released the retained frame and asked the codec for it again. The retained frame is now handed to the returning listener, and it is released if a replacement codec arrives first (issue #96).
+* **Fix:** An animated image no longer holds back a refreshed image after its last loop ends or after a frame fails to decode, and a disposed `MultiImageStreamCompleter` now releases its retained frame and codecs, including codecs that arrive after disposal.
+
+## [4.13.2] - 2026-09-26
+
+* **Fix:** `PathNotFoundException` crash on cold start when the OS cleared the cache directory (e.g. Android low-storage eviction) while Hive was opening the box's `.hive`/`.lock` files during `DefaultCacheManager` initialization. Initialization now retries opening the box once, which recreates the directory (issue #77).
+
+## [4.13.1] - 2026-09-26
+
+* **Fix:** Animated images played slower than their frame durations, e.g. 20ms GIF frames at 60% speed on a 60Hz display, because `MultiImageStreamCompleter` rounded every frame up to the next vsync. Frames now follow their durations on the wall-clock timeline, skipping frames that are already late when decoding is fast enough to catch up ([flutter/flutter#24804](https://github.com/flutter/flutter/issues/24804)).
+
+## [4.13.0] - 2026-09-26
+
+* **Feature:** `maxWidthDiskCache` / `maxHeightDiskCache` now resize WebP images on disk. Before, WebP files were stored at full size. As with JPEG and PNG, this applies when the URL path ends in `.webp`. Requested in issue #78.
+* **Fix:** Animated images (animated WebP, APNG) are no longer resized on disk. Resizing keeps only the first frame, so they are cached as the original file and keep animating.
+
+## [4.12.0] - 2026-09-08
+
+* **Feature:** Added `animate` to `CachedNetworkImage` and `CachedNetworkImageProvider` (default `true`). With `animate: false` a multi-frame image such as a GIF shows its first frame and stops there, without decoding the rest. `animate` is part of the provider key, so toggling it at runtime resolves a different image stream: the widget paints nothing while that stream resolves, and which frame it starts on depends on what the `ImageCache` still holds. Wrap the widget in a `TickerMode` to pause and resume an animation in place. Requested in issue #21.
+* **Fix:** `CachedNetworkImage.evictFromCache` now forwards `cacheKey` to the provider it evicts and clears both the `animate: true` and `animate: false` entries, so the in-memory `ImageCache` eviction is no longer a silent no-op for images rendered with a `cacheKey` or with `animate: false`.
+
+## [4.11.1] - 2026-09-08
+
+* **Fix:** Images turned black on web after the widget was scrolled out of view and back. `MultiImageStreamCompleter` re-decoded the codec on every 0→1 listener transition; for a single-frame image on CanvasKit that produces a second lazy `ui.Image` sharing one `<img>` element, and emitting it disposes the previous image, which clears that element's `src`. The already decoded frame is now handed to the returning listener instead. Animated images still resume decoding. Reported by [@tranhuudang](https://github.com/tranhuudang) (issue #67).
+* **Fix:** The completer handed the codec's own `ui.Image` to `ImageInfo` instead of a clone and never disposed `_nextFrame`, so every decode that was abandoned (listener dropped mid-decode) or superseded leaked a `ui.Image`. Frames are now cloned into `ImageInfo` and the decoded frame is disposed once handed over, matching the framework's `MultiFrameImageStreamCompleter`. That is also the ownership bug behind the black image above: `setImage` disposing the previous `ImageInfo` no longer releases a handle the codec's decoded frame still owns.
+* **Fix:** A frame could be emitted under a codec that had already replaced the one it was decoded from. `_decodeNextFrameAndSchedule` now captures its codec and discards the frame if the codec changed during the await, instead of evaluating `frameCount` against the new codec — which could terminate a running animation and mis-count the new codec's frames.
+* **Fix:** Adding a listener while a decode was already in flight started a second, concurrent decode of the same codec, so two frames could be emitted and dispose each other's image. `addListener` no longer starts a decode while one is pending.
+* **Fix:** A null-check crash when a replacement codec arrived between an animated frame being decoded and its scheduled app-frame callback running, or when a listener removed and re-added itself from the `setImage` callback. Both released the pending frame while `_handleAppFrame` was still reading it. The callback now takes the frame before notifying listeners and returns quietly if the frame it was scheduled for is already gone, and decoding a codec that already has a frame in flight is a no-op.
+* **Fix:** Replaced codecs are now disposed instead of dropped, so a cache hit followed by a network refresh no longer retains the outgoing decoder for the life of the completer. A codec replaced while one of its frames is still decoding is disposed by that decode when it returns, since disposing it earlier would fail the pending `getNextFrame()`.
+
+## [4.11.0] - 2026-09-01
+
+* **Feature:** Added `CachedNetworkImage.preCache()` static method for downloading and caching images without rendering them. Useful for warming the cache before navigation. Supports optional `cacheKey`, `headers`, custom `cacheManager`, disk-resize parameters (`maxWidthDiskCache`, `maxHeightDiskCache`), and an optional `timeout`. Throws a `StateError` instead of silently returning a stale file when refreshing an expired cache entry fails, and an `ArgumentError` (not just an `assert`) when resize parameters are used with a `CacheManager` that isn't an `ImageCacheManager`.
+
+## [4.10.1] - 2026-08-26
+
+* **Fix:** `PathNotFoundException` when the background cleanup sweep deleted a cached file after `getFileFromCache` had already handed out its `FileInfo` but before the image was read. The sweep starts unawaited during initialization, so on cold start every first-frame load raced it. A cached file that disappears mid-read now falls back to a fresh download instead of throwing. Applies to the resize path too, which reads the separately-evictable original entry.
+* **Fix:** `getImageFile` removed its in-flight resize entry only after its stream completed, so abandoning that stream left every later call for the same key waiting on a stream that had already finished, and no image was ever delivered.
+* **Fix:** `putFile` now awaits its Hive metadata write instead of returning while the write is still unsequenced.
+* **Behaviour change:** The cleanup sweep skips entries served within the last 30 seconds, so an image still being loaded is not evicted out from under its reader. Skipped entries lose their place in the eviction order but not the size budget, so `maxNrOfCacheObjects` is still honoured.
+
+reported by [@aycasecr](https://github.com/aycasecr) — thanks! (PR #62)
+
 ## [4.10.0] - 2026-07-30
 
 * **Performance:** `DefaultCacheManager` now reuses a single HTTP client across downloads instead of creating and closing one per request, so connections can be kept alive between images.

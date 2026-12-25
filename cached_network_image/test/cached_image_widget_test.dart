@@ -1,7 +1,9 @@
 import 'package:cached_network_image_ce/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:octo_image/octo_image.dart';
 
 import 'fake_cache_manager.dart';
 import 'image_data.dart';
@@ -35,6 +37,60 @@ void main() {
           .called(1);
     });
 
+    test('evicts the cache entry of a paused image', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final mockCacheManager = MockBaseCacheManager();
+      when(() => mockCacheManager.removeFile(any())).thenAnswer((_) async {});
+      const url = 'https://example.com/img.gif';
+      const provider = CachedNetworkImageProvider(url, animate: false);
+
+      final image = await createTestImage();
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        provider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture<ImageInfo>(ImageInfo(image: image)),
+        ),
+      );
+      expect(PaintingBinding.instance.imageCache.containsKey(provider), isTrue);
+
+      // The caller does not have to know which `animate` the widget used, and
+      // the result reports the eviction whichever variant it matched.
+      final evicted = await CachedNetworkImage.evictFromCache(
+        url,
+        cacheManager: mockCacheManager,
+      );
+      expect(evicted, isTrue);
+
+      expect(
+          PaintingBinding.instance.imageCache.containsKey(provider), isFalse);
+    });
+
+    test('evicts the cache entry of an image with a cacheKey', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final mockCacheManager = MockBaseCacheManager();
+      when(() => mockCacheManager.removeFile(any())).thenAnswer((_) async {});
+      const url = 'https://example.com/keyed.png';
+      const provider = CachedNetworkImageProvider(url, cacheKey: 'custom-key');
+
+      final image = await createTestImage();
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        provider,
+        () => OneFrameImageStreamCompleter(
+          SynchronousFuture<ImageInfo>(ImageInfo(image: image)),
+        ),
+      );
+      expect(PaintingBinding.instance.imageCache.containsKey(provider), isTrue);
+
+      await CachedNetworkImage.evictFromCache(
+        url,
+        cacheKey: 'custom-key',
+        cacheManager: mockCacheManager,
+      );
+
+      expect(
+          PaintingBinding.instance.imageCache.containsKey(provider), isFalse);
+    });
+
     test('uses cacheKey when provided', () async {
       final mockCacheManager = MockBaseCacheManager();
       when(() => mockCacheManager.removeFile(any())).thenAnswer((_) async {});
@@ -55,9 +111,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               imageBuilder: (context, imageProvider) {
@@ -79,9 +137,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
             ),
@@ -100,9 +160,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               width: 100,
@@ -127,9 +189,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               fit: BoxFit.cover,
@@ -157,12 +221,14 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
-              color: Colors.red,
+              color: const Color(0xFFF44336),
               colorBlendMode: BlendMode.srcOver,
             ),
           ),
@@ -177,9 +243,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               filterQuality: FilterQuality.high,
@@ -196,9 +264,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               memCacheWidth: 50,
@@ -211,14 +281,39 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('passes animate to the image provider', (tester) async {
+      var imageUrl = 'animate-test';
+      cacheManager.returns(imageUrl, kTransparentImage);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
+              imageUrl: imageUrl,
+              cacheManager: cacheManager,
+              animate: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final octoImage = tester.widget<OctoImage>(find.byType(OctoImage));
+      expect((octoImage.image as CachedNetworkImageProvider).animate, isFalse);
+    });
+
     testWidgets('useOldImageOnUrlChange works without error', (tester) async {
       var imageUrl = 'old-image-test';
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               useOldImageOnUrlChange: true,
@@ -235,9 +330,11 @@ void main() {
       cacheManager.returns(imageUrl, kTransparentImage);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               placeholderFadeInDuration: const Duration(milliseconds: 300),
@@ -257,14 +354,16 @@ void main() {
       var errorBuilderCalled = false;
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               errorWidget: (context, url, error) {
                 errorBuilderCalled = true;
-                return const Icon(Icons.error);
+                return const Text('error');
               },
             ),
           ),
@@ -281,14 +380,16 @@ void main() {
       DownloadProgress? lastProgress;
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               progressIndicatorBuilder: (context, url, progress) {
                 lastProgress = progress;
-                return const CircularProgressIndicator();
+                return const SizedBox();
               },
             ),
           ),
@@ -323,14 +424,16 @@ void main() {
       var placeholderBuilt = false;
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               placeholder: (context, url) {
                 placeholderBuilt = true;
-                return const CircularProgressIndicator();
+                return const SizedBox();
               },
             ),
           ),
@@ -350,14 +453,16 @@ void main() {
       var placeholderBuilt = false;
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               placeholder: (context, url) {
                 placeholderBuilt = true;
-                return const CircularProgressIndicator();
+                return const SizedBox();
               },
             ),
           ),
@@ -384,20 +489,22 @@ void main() {
       await tester.pumpWidget(
         StatefulBuilder(
           builder: (context, setState) {
-            return MaterialApp(
-              home: Scaffold(
-                body: Column(
+            return Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: const MediaQueryData(),
+                child: Column(
                   children: [
                     CachedNetworkImage(
                       imageUrl: currentUrl,
                       cacheManager: cacheManager,
                       placeholder: (context, url) {
                         placeholderBuilt = true;
-                        return const CircularProgressIndicator();
+                        return const SizedBox();
                       },
                     ),
-                    TextButton(
-                      onPressed: () => setState(() => currentUrl = uncachedUrl),
+                    GestureDetector(
+                      onTap: () => setState(() => currentUrl = uncachedUrl),
                       child: const Text('Switch'),
                     ),
                   ],
@@ -421,6 +528,154 @@ void main() {
     });
 
     testWidgets(
+        'does not re-run the disk-cache pre-check on an unrelated rebuild '
+        'that only passes a new errorListener closure (#32)', (tester) async {
+      // Image is NOT yet in the disk cache (still "loading"), which is the
+      // scenario from the reported issue: every parent rebuild while the
+      // image is loading re-triggered the cache pre-check and, in doing so,
+      // hid the placeholder for a frame each time, causing a visible
+      // flicker.
+      var imageUrl = 'unrelated-rebuild-not-cached-test';
+      var cacheCheckCount = 0;
+      when(
+        () => cacheManager.getFileFromCache(
+          imageUrl,
+          ignoreMemCache: any(named: 'ignoreMemCache'),
+        ),
+      ).thenAnswer((_) async {
+        cacheCheckCount++;
+        return null;
+      });
+      cacheManager.returns(imageUrl, kTransparentImage);
+      var rebuildCount = 0;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            return Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: const MediaQueryData(),
+                child: Column(
+                  children: [
+                    CachedNetworkImage(
+                      imageUrl: imageUrl,
+                      cacheManager: cacheManager,
+                      // A fresh closure every build, like most real callers
+                      // pass (e.g. `errorListener: (e) { ... }` written
+                      // inline). This must not be mistaken for the image
+                      // target changing.
+                      errorListener: (error) {},
+                      // Deliberately not an indeterminate spinner: that would
+                      // keep an animation ticking forever once shown, which
+                      // would make pump/pumpAndSettle calls below hang for
+                      // reasons unrelated to what this test is checking.
+                      placeholder: (context, url) => const Text('loading'),
+                    ),
+                    GestureDetector(
+                      onTap: () => setState(() => rebuildCount++),
+                      child: const Text('Unrelated setState'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      );
+      // Let the initial disk-cache pre-check resolve.
+      await tester.pump();
+      await tester.pump();
+      expect(cacheCheckCount, 1,
+          reason: 'Exactly one pre-check should run for the initial build');
+
+      // Simulate a parent doing repeated, unrelated setState calls (e.g. a
+      // streaming chat UI) while this image is still loading. Each rebuild
+      // passes a brand new `errorListener` closure, as above. None of these
+      // should trigger another disk-cache pre-check, since nothing about
+      // the image target actually changed.
+      for (var i = 0; i < 5; i++) {
+        await tester.tap(find.text('Unrelated setState'));
+        await tester.pump();
+        await tester.pump();
+      }
+      expect(cacheCheckCount, 1,
+          reason: 'Unrelated rebuilds must not re-trigger the disk-cache '
+              'pre-check (and the placeholder flicker that comes with it)');
+    });
+
+    testWidgets(
+        'does not re-run the disk-cache pre-check on an unrelated rebuild '
+        'that only passes a content-equal but new httpHeaders map (#68)',
+        (tester) async {
+      // Same class of bug as the errorListener case above, entered through
+      // `httpHeaders` instead: `Map` has no value equality, so comparing it
+      // with `!=` treats a fresh-but-equal map literal (the normal way to
+      // pass headers inline) as a real config change on every rebuild.
+      var imageUrl = 'unrelated-rebuild-headers-test';
+      var cacheCheckCount = 0;
+      when(
+        () => cacheManager.getFileFromCache(
+          imageUrl,
+          ignoreMemCache: any(named: 'ignoreMemCache'),
+        ),
+      ).thenAnswer((_) async {
+        cacheCheckCount++;
+        return null;
+      });
+      cacheManager.returns(imageUrl, kTransparentImage);
+      var rebuildCount = 0;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            return Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: const MediaQueryData(),
+                child: Column(
+                  children: [
+                    CachedNetworkImage(
+                      imageUrl: imageUrl,
+                      cacheManager: cacheManager,
+                      // A fresh (but content-equal) map literal every build,
+                      // like most real callers pass (e.g.
+                      // `httpHeaders: {'Authorization': token}` written
+                      // inline). This must not be mistaken for the image
+                      // target changing. Deliberately not `const`: a const
+                      // map would be canonicalized to the same instance on
+                      // every build, which wouldn't exercise this bug.
+                      // ignore: prefer_const_literals_to_create_immutables
+                      httpHeaders: {'Authorization': 'token'},
+                      placeholder: (context, url) => const Text('loading'),
+                    ),
+                    GestureDetector(
+                      onTap: () => setState(() => rebuildCount++),
+                      child: const Text('Unrelated setState'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(cacheCheckCount, 1,
+          reason: 'Exactly one pre-check should run for the initial build');
+
+      for (var i = 0; i < 5; i++) {
+        await tester.tap(find.text('Unrelated setState'));
+        await tester.pump();
+        await tester.pump();
+      }
+      expect(cacheCheckCount, 1,
+          reason: 'Unrelated rebuilds must not re-trigger the disk-cache '
+              'pre-check (and the placeholder flicker that comes with it)');
+    });
+
+    testWidgets(
         'always shows placeholder when disablePlaceholderOnCacheHit is false',
         (tester) async {
       var imageUrl = 'always-placeholder-test';
@@ -429,15 +684,17 @@ void main() {
       var placeholderBuilt = false;
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: CachedNetworkImage(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(),
+            child: CachedNetworkImage(
               imageUrl: imageUrl,
               cacheManager: cacheManager,
               disablePlaceholderOnCacheHit: false,
               placeholder: (context, url) {
                 placeholderBuilt = true;
-                return const CircularProgressIndicator();
+                return const SizedBox();
               },
             ),
           ),

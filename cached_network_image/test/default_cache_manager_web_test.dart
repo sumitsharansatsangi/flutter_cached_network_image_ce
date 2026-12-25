@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io' as io;
 
+import 'package:cached_network_image_ce/cached_network_image.dart'
+    show CleanupStrategy, LruCleanupStrategy;
 import 'package:cached_network_image_ce/src/cache/default_cache_manager_web.dart';
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
+import 'package:clock/clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 // ignore: implementation_imports
@@ -34,6 +37,59 @@ class _CorruptPayloadAdapter extends TypeAdapter<_CorruptPayload> {
       writer.writeString(obj.data);
 }
 
+final class _WebTestHive extends HiveImpl {
+  final data = _WebTestDataBox();
+
+  @override
+  Future<LazyBox<E>> openLazyBox<E>(
+    String name, {
+    HiveCipher? encryptionCipher,
+    int? keyCrc,
+    KeyComparator? keyComparator,
+    CompactionStrategy? compactionStrategy,
+    bool crashRecovery = true,
+    String? path,
+    String? collection,
+    List<int>? encryptionKey,
+  }) async =>
+      data as LazyBox<E>;
+}
+
+final class _WebTestDataBox extends Fake implements LazyBox<List<int>> {
+  final entries = <dynamic, List<int>>{};
+  Future<void> Function()? beforeReadReturns;
+  Future<void> Function(List<int>)? beforeWrite;
+  Future<void> Function(dynamic)? beforeDelete;
+
+  @override
+  Future<List<int>?> get(dynamic key, {List<int>? defaultValue}) async {
+    final result = entries[key] ?? defaultValue;
+    await beforeReadReturns?.call();
+    return result;
+  }
+
+  @override
+  Future<void> put(dynamic key, List<int> value) async {
+    await beforeWrite?.call(value);
+    entries[key] = value;
+  }
+
+  @override
+  Future<void> delete(dynamic key) async {
+    await beforeDelete?.call(key);
+    entries.remove(key);
+  }
+
+  @override
+  bool containsKey(dynamic key) => entries.containsKey(key);
+
+  @override
+  bool get isOpen => true;
+
+  @override
+  Future<void> close() async {}
+}
+
 void main() {
   late io.Directory hiveTempDir;
   late HiveInterface testHive;
@@ -61,6 +117,8 @@ void main() {
       final manager = DefaultCacheManager(hiveInstance: testHive);
       expect(manager.stalePeriod, const Duration(days: 7));
       expect(manager.maxNrOfCacheObjects, 200);
+      expect(manager.maxIdleDuration, isNull);
+      expect(manager.cleanupOnInitialize, isTrue);
     });
 
     test('accepts custom values', () {
@@ -68,9 +126,14 @@ void main() {
         hiveInstance: testHive,
         stalePeriod: const Duration(days: 14),
         maxNrOfCacheObjects: 50,
+        maxIdleDuration: const Duration(hours: 1),
+        cleanupOnInitialize: false,
+        cleanupStrategy: const LruCleanupStrategy(),
       );
       expect(manager.stalePeriod, const Duration(days: 14));
       expect(manager.maxNrOfCacheObjects, 50);
+      expect(manager.maxIdleDuration, const Duration(hours: 1));
+      expect(manager.cleanupOnInitialize, isFalse);
     });
 
     test('accepts custom httpClientFactory', () {
@@ -220,6 +283,139 @@ void main() {
         await manager.getFileFromCache('https://example.com/empty-2.png'),
         isNull,
       );
+    });
+
+    test('getCacheSize sums cached bytes and drops on remove/empty', () async {
+      expect(await manager.getCacheSize(), 0);
+
+      const url1 = 'https://example.com/size-1.png';
+      const url2 = 'https://example.com/size-2.png';
+      await manager.putFile(url1, List.filled(10, 1), fileExtension: 'png');
+      await manager.putFile(url2, List.filled(32, 2), fileExtension: 'png');
+      expect(await manager.getCacheSize(), 42);
+
+      await manager.removeFile(url1);
+      expect(await manager.getCacheSize(), 32);
+
+      await manager.emptyCache();
+      expect(await manager.getCacheSize(), 0);
+    });
+
+    test('getCacheSize ignores malformed metadata entries', () async {
+      await manager.putFile(
+        'https://example.com/size-ok.png',
+        List.filled(32, 1),
+        fileExtension: 'png',
+      );
+      final metaBox = testHive.box<Map>('cached_network_image_cache');
+      await metaBox.put('__bad_length__', {'length': 'not-an-int'});
+      // Has a length but lacks the url that CacheEntryMetadata.fromMap needs.
+      await metaBox.put('__no_url__', {'length': 5});
+
+      expect(await manager.getCacheSize(), 32);
+    });
+
+    test('getCacheSize skips metadata whose bytes were never stored', () async {
+      await manager.putFile(
+        'https://example.com/size-ok.png',
+        List.filled(32, 1),
+        fileExtension: 'png',
+      );
+      await testHive.box<Map>('cached_network_image_cache').put(
+            'https://example.com/no-bytes.png',
+            CacheEntryMetadata(
+              url: 'https://example.com/no-bytes.png',
+              relativePath: 'no-bytes.png',
+              validTill: DateTime.now().add(const Duration(days: 1)),
+              length: 10,
+            ).toMap(),
+          );
+
+      expect(await manager.getCacheSize(), 32);
+    });
+  });
+
+  group('WebCacheManager overlapping stores and reads', () {
+    late _WebTestHive hive;
+    late DefaultCacheManager manager;
+    const url = 'https://example.com/replacement.png';
+
+    setUp(() {
+      hive = _WebTestHive()..init(hiveTempDir.path);
+      manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(manager.dispose);
+    });
+
+    test('same-key stores commit their metadata and bytes in order', () async {
+      var now = DateTime.utc(2026);
+      await withClock(Clock(() => now), () async {
+        final firstWrite = Completer<void>();
+        final finishFirstWrite = Completer<void>();
+        hive.data.beforeWrite = (bytes) async {
+          if (bytes.length == 1) {
+            firstWrite.complete();
+            await finishFirstWrite.future;
+          }
+        };
+        final first =
+            manager.putFile(url, [1], maxAge: const Duration(days: 1));
+        await firstWrite.future;
+        final second = manager.putFile(url, [2, 3]);
+        try {
+          await Future<void>.delayed(Duration.zero);
+          expect(hive.data.entries, isEmpty);
+          expect(await manager.getFileFromCache(url), isNull);
+          now = now.add(const Duration(hours: 2));
+        } finally {
+          finishFirstWrite.complete();
+        }
+        await Future.wait([first, second]);
+
+        final raw = hive.box<Map>('cached_network_image_cache').get(url)!;
+        expect(raw['touchedAt'], now.millisecondsSinceEpoch);
+        expect(
+            raw['validTill'], DateTime.utc(2026, 1, 31).millisecondsSinceEpoch);
+        expect(await (await manager.getFileFromCache(url))!.file.readAsBytes(),
+            [2, 3]);
+        expect(await manager.getCacheSize(), 2);
+      });
+    });
+
+    test('a read spanning an overwrite does not materialize old bytes',
+        () async {
+      await withClock(Clock.fixed(DateTime.utc(2026)), () async {
+        await manager.putFile(url, [1]);
+        final readStarted = Completer<void>();
+        final finishRead = Completer<void>();
+        hive.data.beforeReadReturns = () {
+          readStarted.complete();
+          return finishRead.future;
+        };
+        final read = manager.getFileFromCache(url);
+        await readStarted.future;
+        try {
+          await manager.putFile(url, [2]);
+        } finally {
+          hive.data.beforeReadReturns = null;
+          finishRead.complete();
+        }
+        expect(await read, isNull);
+        expect(await (await manager.getFileFromCache(url))!.file.readAsBytes(),
+            [2]);
+      });
+    });
+
+    test('a failed bytes write discards the incomplete replacement', () async {
+      final old = await manager.putFile(url, [1]);
+      hive.data.beforeWrite =
+          (_) async => throw StateError('bytes write failed');
+      await expectLater(manager.putFile(url, [2, 3]), throwsStateError);
+      expect(await old.exists(), isFalse);
+      expect(await manager.getFileFromCache(url), isNull);
+      expect(await manager.getCacheSize(), 0);
     });
   });
 
@@ -841,9 +1037,276 @@ void main() {
   // =====================================================================
 
   group('WebCacheManager cleanup', () {
+    test('defers cleanup and uses touchedAt for idle retention', () async {
+      final createdAt = DateTime.utc(2026, 1, 1);
+      final writer = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxIdleDuration: const Duration(hours: 1),
+      );
+      await withClock(Clock.fixed(createdAt), () async {
+        await writer.putFile(
+          'https://example.com/web-deferred.png',
+          [0],
+        );
+        await writer.putFile(
+          'https://example.com/web-idle-old.png',
+          [1],
+        );
+      });
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(minutes: 90))),
+        () => writer.putFile(
+          'https://example.com/web-idle-recent.png',
+          [2],
+        ),
+      );
+      await writer.dispose();
+
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxIdleDuration: const Duration(hours: 1),
+      );
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(hours: 2))),
+        () async {
+          expect(
+            await manager.getFileFromCache(
+              'https://example.com/web-deferred.png',
+            ),
+            isNotNull,
+            reason: 'cleanup remains deferred during initialization',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        },
+      );
+      await manager.dispose();
+
+      final cleanupManager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxIdleDuration: const Duration(hours: 1),
+      );
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(hours: 2, seconds: 31))),
+        () => cleanupManager.startCleanup(),
+      );
+
+      expect(
+        await cleanupManager.getFileFromCache(
+          'https://example.com/web-deferred.png',
+        ),
+        isNotNull,
+      );
+      expect(
+        await cleanupManager.getFileFromCache(
+          'https://example.com/web-idle-old.png',
+        ),
+        isNull,
+      );
+      expect(
+        await cleanupManager.getFileFromCache(
+          'https://example.com/web-idle-recent.png',
+        ),
+        isNotNull,
+      );
+      await cleanupManager.dispose();
+    });
+
+    test('startCleanup trims entries with the configured LRU strategy',
+        () async {
+      final createdAt = DateTime.utc(2026, 1, 1);
+      final writer = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      for (var i = 0; i < 4; i++) {
+        await withClock(
+          Clock.fixed(createdAt.add(Duration(minutes: i))),
+          () => writer.putFile(
+            'https://example.com/web-lru-$i.png',
+            [i],
+          ),
+        );
+      }
+      await writer.dispose();
+
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(hours: 1))),
+        () => manager.startCleanup(),
+      );
+
+      expect(
+        await manager.getFileFromCache('https://example.com/web-lru-0.png'),
+        isNull,
+      );
+      expect(
+        await manager.getFileFromCache('https://example.com/web-lru-1.png'),
+        isNull,
+      );
+      expect(
+        await manager.getFileFromCache('https://example.com/web-lru-2.png'),
+        isNotNull,
+      );
+      expect(
+        await manager.getFileFromCache('https://example.com/web-lru-3.png'),
+        isNotNull,
+      );
+      await manager.dispose();
+    });
+
+    test('LRU treats legacy web entries as older than touched entries',
+        () async {
+      final metadataBox = await testHive.openBox<Map>(
+        'cached_network_image_cache',
+      );
+      final dataBox = await testHive.openLazyBox<List<int>>(
+        'cached_network_image_data',
+      );
+      final createdAt = DateTime.utc(2026, 1, 1);
+      await metadataBox.put('legacy', {
+        'url': 'https://example.com/legacy.png',
+        'relativePath': 'legacy.png',
+        'validTill':
+            createdAt.add(const Duration(days: 30)).millisecondsSinceEpoch,
+        'length': 1,
+      });
+      await dataBox.put('legacy', [0]);
+
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 2,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      await withClock(Clock.fixed(createdAt), () async {
+        await manager.putFile('https://example.com/fresh-1.png', [1]);
+        await manager.putFile('https://example.com/fresh-2.png', [2]);
+      });
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+        manager.startCleanup,
+      );
+
+      expect(await manager.getFileFromCache('legacy'), isNull);
+      expect(
+        await manager.getFileFromCache('https://example.com/fresh-1.png'),
+        isNotNull,
+      );
+      expect(
+        await manager.getFileFromCache('https://example.com/fresh-2.png'),
+        isNotNull,
+      );
+      await manager.dispose();
+    });
+
+    test('idle cleanup expires legacy web entries without touchedAt', () async {
+      final metadataBox = await testHive.openBox<Map>(
+        'cached_network_image_cache',
+      );
+      final dataBox = await testHive.openLazyBox<List<int>>(
+        'cached_network_image_data',
+      );
+      final now = DateTime.utc(2026, 1, 1);
+      await metadataBox.put('legacy-idle', {
+        'url': 'https://example.com/legacy-idle.png',
+        'relativePath': 'legacy-idle.png',
+        'validTill': now.add(const Duration(days: 30)).millisecondsSinceEpoch,
+        'length': 1,
+      });
+      await dataBox.put('legacy-idle', [0]);
+
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxIdleDuration: const Duration(hours: 1),
+      );
+      await withClock(Clock.fixed(now), manager.startCleanup);
+
+      expect(await manager.getFileFromCache('legacy-idle'), isNull);
+      await manager.dispose();
+    });
+
+    test('capacity cleanup keeps the file returned by putFile', () async {
+      final createdAt = DateTime.utc(2026, 1, 1);
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 1,
+      );
+
+      await withClock(Clock.fixed(createdAt), () {
+        return manager.putFile(
+          'https://example.com/web-old.png',
+          [1],
+          maxAge: const Duration(days: 1),
+        );
+      });
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+        manager.startCleanup,
+      );
+
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 32))),
+        () async {
+          final file = await manager.putFile(
+            'https://example.com/web-new.png',
+            [2],
+            maxAge: const Duration(minutes: 1),
+          );
+          await manager.startCleanup();
+          expect(await file.readAsBytes(), [2]);
+        },
+      );
+
+      expect(
+        await manager.getFileFromCache('https://example.com/web-new.png'),
+        isNotNull,
+      );
+      expect(
+        await manager.getFileFromCache('https://example.com/web-old.png'),
+        isNull,
+      );
+      await manager.dispose();
+    });
+
+    test('recently served bookkeeping prunes stale web entries', () async {
+      final createdAt = DateTime.utc(2026, 1, 1);
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        cleanupOnInitialize: false,
+      );
+
+      await withClock(Clock.fixed(createdAt), () async {
+        for (var i = 0; i <= 64; i++) {
+          await manager.putFile('https://example.com/web-prune-$i.png', [i]);
+        }
+      });
+      expect(manager.debugRecentlyServedCount, 65);
+
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+        () => manager.putFile('https://example.com/web-prune-new.png', [0]),
+      );
+
+      expect(manager.debugRecentlyServedCount, 1);
+      await manager.dispose();
+    });
+
     test('enforces maxNrOfCacheObjects by evicting oldest entries', () async {
       final manager = DefaultCacheManager(
         hiveInstance: testHive,
+        cleanupOnInitialize: false,
         maxNrOfCacheObjects: 3,
         stalePeriod: const Duration(days: 1),
       );
@@ -888,6 +1351,488 @@ void main() {
 
       await manager2.emptyCache();
       await manager2.dispose();
+    });
+  });
+
+  // =====================================================================
+  // Byte limit / oversized entries
+  // =====================================================================
+
+  group('WebCacheManager byte limit', () {
+    List<int> bytes(int length) => List.filled(length, 0);
+
+    Future<void> waitForEviction() =>
+        Future<void>.delayed(const Duration(milliseconds: 20));
+
+    /// Polls [getCacheSize] until it is at most [limit], for up to 2 s, and
+    /// returns the last size read.
+    Future<int> pollCacheSize(
+      Future<int> Function() getCacheSize,
+      int limit,
+    ) async {
+      var size = await getCacheSize();
+      for (var i = 0; i < 100 && size > limit; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        size = await getCacheSize();
+      }
+      return size;
+    }
+
+    test('defaults to no byte limit', () {
+      expect(
+        DefaultCacheManager(hiveInstance: testHive).maxCacheSizeInBytes,
+        isNull,
+      );
+    });
+
+    test('rejects a non-positive limit', () {
+      expect(
+        () => DefaultCacheManager(
+          hiveInstance: testHive,
+          maxCacheSizeInBytes: 0,
+        ),
+        throwsA(isA<AssertionError>()),
+      );
+    });
+
+    test('a store over the limit evicts in strategy order without startCleanup',
+        () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 100,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock.fixed(t0), () {
+        return manager.putFile('https://example.com/a', bytes(40), key: 'a');
+      });
+      await withClock(Clock.fixed(t0.add(const Duration(minutes: 1))), () {
+        return manager.putFile('https://example.com/b', bytes(40), key: 'b');
+      });
+      await withClock(Clock.fixed(t0.add(const Duration(minutes: 2))), () {
+        return manager.putFile('https://example.com/c', bytes(40), key: 'c');
+      });
+      await waitForEviction();
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
+      expect(await manager.getFileFromCache('c'), isNotNull);
+      expect(await manager.getCacheSize(), lessThanOrEqualTo(100));
+    });
+
+    test('a store finishing after dispose starts no byte pass', () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'a') return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+
+      var sortedAfterDispose = false;
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 31));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await deleteStarted.future;
+
+        strategy.onSort = () => sortedAfterDispose = true;
+        final disposing = manager.dispose();
+        await manager.putFile('https://example.com/c', bytes(40), key: 'c');
+        releaseDelete.complete();
+        await disposing;
+      });
+
+      expect(sortedAfterDispose, isFalse);
+    });
+
+    test('a byte pass queued before dispose does not restart after it',
+        () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'a') return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+
+      var sortedAfterDispose = false;
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 31));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await deleteStarted.future;
+        // Queues another byte pass behind the one in flight.
+        await manager.putFile('https://example.com/c', bytes(40), key: 'c');
+
+        strategy.onSort = () => sortedAfterDispose = true;
+        final disposing = manager.dispose();
+        releaseDelete.complete();
+        await disposing;
+      });
+
+      expect(sortedAfterDispose, isFalse);
+    });
+
+    test('an initialization finishing during dispose does not evict by bytes',
+        () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final writer = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+      );
+      await writer.putFile('https://example.com/a', bytes(60), key: 'a');
+      await writer.dispose();
+
+      var sorts = 0;
+      final strategy = _HookedLruCleanupStrategy()..onSort = () => sorts++;
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final reader = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(() async {
+        await manager.dispose();
+        await reader.dispose();
+        await hive.close();
+      });
+
+      unawaited(manager.getFileFromCache('missing'));
+      await manager.dispose();
+
+      expect(sorts, 0);
+      expect(await reader.getFileFromCache('a'), isNotNull);
+    });
+
+    test('a full sweep running at dispose does not evict by bytes', () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'x' || deleteStarted.isCompleted) return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      var sorts = 0;
+      final strategy = _HookedLruCleanupStrategy()..onSort = () => sorts++;
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      await withClock(Clock.fixed(t0), () {
+        return manager.putFile('https://example.com/x', bytes(10),
+            key: 'x', maxAge: const Duration(seconds: 1));
+      });
+
+      await withClock(Clock.fixed(t0.add(const Duration(hours: 1))), () async {
+        // The sweep blocks deleting the expired x.
+        final sweep = manager.startCleanup();
+        await deleteStarted.future;
+        // Over the limit: asks the sweep in flight to run again.
+        for (final key in ['a', 'b']) {
+          await manager.putFile('https://example.com/$key', bytes(30),
+              key: key);
+        }
+        final disposing = manager.dispose();
+        releaseDelete.complete();
+        await sweep;
+        await disposing;
+      });
+
+      expect(sorts, 0);
+    });
+
+    test('byte eviction does not enforce the count cap', () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxNrOfCacheObjects: 2,
+        maxCacheSizeInBytes: 1000,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      for (var i = 0; i < 4; i++) {
+        await withClock(Clock.fixed(t0.add(Duration(minutes: i))), () {
+          return manager.putFile(
+            'https://example.com/count-$i',
+            bytes(10),
+            key: 'count-$i',
+          );
+        });
+      }
+      await waitForEviction();
+
+      for (var i = 0; i < 4; i++) {
+        expect(await manager.getFileFromCache('count-$i'), isNotNull);
+      }
+    });
+
+    test('startup sweep enforces the byte limit', () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      final writer = DefaultCacheManager(hiveInstance: testHive);
+      await withClock(Clock.fixed(t0), () async {
+        for (var i = 0; i < 3; i++) {
+          await writer.putFile(
+            'https://example.com/startup-$i',
+            bytes(40),
+            key: 'startup-$i',
+          );
+        }
+      });
+      await writer.dispose();
+
+      final reader = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 100,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(reader.dispose);
+
+      // The startup sweep started by this first call inherits the clock.
+      await withClock(
+        Clock.fixed(t0.add(const Duration(hours: 1))),
+        reader.getCacheSize,
+      );
+
+      expect(await pollCacheSize(reader.getCacheSize, 100), 80);
+    });
+
+    test('a protected entry is evicted by the scheduled retry', () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 29, milliseconds: 990));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await waitForEviction();
+
+        // getCacheSize does not extend protection, unlike getFileFromCache.
+        expect(await manager.getCacheSize(), 80);
+
+        now = t0.add(const Duration(seconds: 31));
+        expect(await pollCacheSize(manager.getCacheSize, 50), 40);
+      });
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
+    });
+
+    test('a sweep retry under the byte limit does not enforce the count cap',
+        () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxNrOfCacheObjects: 2,
+        maxCacheSizeInBytes: 1000,
+        cleanupOnInitialize: false,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        for (var i = 0; i < 3; i++) {
+          await manager.putFile(
+            'https://example.com/retry-$i',
+            bytes(10),
+            key: 'retry-$i',
+          );
+        }
+
+        // All entries are protected, so the sweep arms a retry that fires
+        // 10 ms later, when their protection has expired.
+        now = t0.add(const Duration(seconds: 29, milliseconds: 990));
+        await manager.debugRunCleanup();
+        now = t0.add(const Duration(seconds: 31));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+
+      for (var i = 0; i < 3; i++) {
+        expect(await manager.getFileFromCache('retry-$i'), isNotNull);
+      }
+    });
+
+    test('startCleanup during a byte pass still runs the full sweep', () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 100,
+        cleanupOnInitialize: false,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/x', bytes(60), key: 'x');
+        now = t0.add(const Duration(minutes: 1));
+        await manager.putFile(
+          'https://example.com/expired',
+          bytes(10),
+          key: 'expired',
+          maxAge: Duration.zero,
+        );
+        now = t0.add(const Duration(minutes: 2));
+        Future<void>? cleanup;
+        // The byte pass started by this store calls startCleanup mid-pass.
+        strategy.onSort = () => cleanup = manager.startCleanup();
+        await manager.putFile('https://example.com/y', bytes(60), key: 'y');
+        await cleanup;
+      });
+
+      expect(await manager.getFileFromCache('expired'), isNull);
+      expect(await manager.getFileFromCache('x'), isNull);
+      expect(await manager.getFileFromCache('y'), isNotNull);
+    });
+
+    test('after startCleanup, byte-only overflow skips the full sweep',
+        () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 100,
+        cleanupOnInitialize: false,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        await manager.startCleanup();
+        await manager.putFile('https://example.com/x', bytes(60), key: 'x');
+        now = t0.add(const Duration(minutes: 1));
+        await manager.putFile(
+          'https://example.com/expired',
+          bytes(10),
+          key: 'expired',
+          maxAge: Duration.zero,
+        );
+        now = t0.add(const Duration(minutes: 2));
+        await manager.putFile('https://example.com/y', bytes(60), key: 'y');
+        await waitForEviction();
+      });
+
+      // The expiry pass belongs to the full sweep only.
+      expect(await manager.getFileFromCache('expired'), isNotNull);
+      expect(await manager.getFileFromCache('x'), isNull);
+      expect(await manager.getFileFromCache('y'), isNotNull);
+    });
+
+    test('oversized putFile is returned but not cached', () async {
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 10,
+      );
+      addTearDown(manager.dispose);
+      const url = 'https://example.com/put';
+
+      await manager.putFile(url, bytes(5));
+      final file = await manager.putFile(url, bytes(20));
+
+      expect(await file.length(), 20);
+      expect(manager.debugIsMaterialized(file.path), isFalse);
+      expect(await manager.getFileFromCache(url), isNull);
+      expect(await manager.getCacheSize(), 0);
+      expect(
+        testHive.box<Map>('cached_network_image_cache').containsKey(url),
+        isFalse,
+      );
+      expect(
+        testHive
+            .lazyBox<List<int>>('cached_network_image_data')
+            .containsKey(url),
+        isFalse,
+      );
+    });
+
+    test('oversized download is delivered but not cached', () async {
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 10,
+        httpClientFactory: () => http_testing.MockClient(
+          (request) async => http.Response.bytes(bytes(20), 200),
+        ),
+      );
+      addTearDown(manager.dispose);
+      const url = 'https://example.com/oversized.png';
+
+      final info = await manager
+          .getFileStream(url)
+          .where((response) => response is FileInfo)
+          .cast<FileInfo>()
+          .last;
+
+      expect(info.source, FileSource.Online);
+      expect(await info.file.length(), 20);
+      expect(manager.debugIsMaterialized(info.file.path), isFalse);
+      expect(await manager.getFileFromCache(url), isNull);
+      expect(await manager.getCacheSize(), 0);
+    });
+
+    test('entry exactly at the limit is cached', () async {
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 10,
+      );
+      addTearDown(manager.dispose);
+      const url = 'https://example.com/exact';
+
+      await manager.putFile(url, bytes(10));
+
+      expect(await manager.getFileFromCache(url), isNotNull);
     });
   });
 
@@ -1263,6 +2208,21 @@ void main() {
       await manager.dispose();
     });
   });
+}
+
+/// LRU strategy that runs [onSort] once, on its next call.
+final class _HookedLruCleanupStrategy extends CleanupStrategy {
+  void Function()? onSort;
+
+  @override
+  List<MapEntry<String, CacheEntryMetadata>> sortForEviction(
+    List<MapEntry<String, CacheEntryMetadata>> entries,
+  ) {
+    final hook = onSort;
+    onSort = null;
+    hook?.call();
+    return const LruCleanupStrategy().sortForEviction(entries);
+  }
 }
 
 /// A wrapper around [http.Client] that tracks whether [close] was called.

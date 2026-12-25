@@ -1,19 +1,36 @@
 import 'dart:async';
 import 'dart:io' as io;
+import 'dart:ui' as ui;
 
 import 'package:cached_network_image_ce/cached_network_image.dart'
-    show LruCleanupStrategy, TtlCleanupStrategy;
+    show CleanupStrategy, LruCleanupStrategy, TtlCleanupStrategy;
 import 'package:cached_network_image_ce/src/cache/default_cache_manager.dart';
+import 'package:cached_network_image_ce/src/cache/interceptors/cache_interceptor.dart';
+import 'package:cached_network_image_ce/src/image_provider/_image_loader.dart'
+    as io_loader;
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
+import 'package:clock/clock.dart';
+import 'package:file/file.dart' as fs;
+import 'package:file/local.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show ImageChunkEvent;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 // ignore: implementation_imports
 import 'package:hive_ce/src/hive_impl.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
+import 'package:path/path.dart' as path;
 
+import 'fake_cache_manager.dart';
+import 'image_data.dart';
 import 'support/http_clients.dart';
+
+typedef _FileWriteResult = ({
+  fs.File? file,
+  Object? error,
+  StackTrace? stackTrace,
+});
 
 /// A custom object that forces Hive to write a user-defined typeId into
 /// the box file. When the box is later opened without this adapter
@@ -21,6 +38,260 @@ import 'support/http_clients.dart';
 class _CorruptPayload {
   _CorruptPayload(this.data);
   final String data;
+}
+
+final class _BlockingStoreInterceptor extends CacheInterceptor {
+  final Completer<void> entered = Completer<void>();
+  final Completer<void> _release = Completer<void>();
+
+  @override
+  void onStore(CacheStoreData data, CacheStoreHandler handler) {
+    entered.complete();
+    _release.future.then((_) => handler.next(data));
+  }
+
+  void release() {
+    if (!_release.isCompleted) _release.complete();
+  }
+}
+
+final class _BlockingDeleteFile extends fs
+    .ForwardingFileSystemEntity<fs.File, io.File> with fs.ForwardingFile {
+  _BlockingDeleteFile(
+    this.delegate,
+    this.entered,
+    this.release,
+  );
+
+  @override
+  final io.File delegate;
+
+  final Completer<void> entered;
+  final Completer<void> release;
+
+  @override
+  fs.FileSystem get fileSystem => const LocalFileSystem();
+
+  @override
+  fs.Directory wrapDirectory(io.Directory delegate) =>
+      fileSystem.directory(delegate.path);
+
+  @override
+  fs.File wrapFile(io.File delegate) => fileSystem.file(delegate.path);
+
+  @override
+  fs.Link wrapLink(io.Link delegate) => fileSystem.link(delegate.path);
+
+  @override
+  Future<fs.File> delete({bool recursive = false}) async {
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+    return wrapFile(
+      await delegate.delete(recursive: recursive) as io.File,
+    );
+  }
+}
+
+final class _BlockingListDirectory
+    extends fs.ForwardingFileSystemEntity<fs.Directory, io.Directory>
+    with fs.ForwardingDirectory {
+  _BlockingListDirectory(this.delegate, this.entered, this.release);
+
+  @override
+  final io.Directory delegate;
+
+  final Completer<void> entered;
+  final Completer<void> release;
+
+  @override
+  fs.FileSystem get fileSystem => const LocalFileSystem();
+
+  @override
+  fs.Directory wrapDirectory(io.Directory delegate) =>
+      fileSystem.directory(delegate.path);
+
+  @override
+  fs.File wrapFile(io.File delegate) => fileSystem.file(delegate.path);
+
+  @override
+  fs.Link wrapLink(io.Link delegate) => fileSystem.link(delegate.path);
+
+  @override
+  fs.Directory childDirectory(String basename) =>
+      fileSystem.directory('${delegate.path}/$basename');
+
+  @override
+  fs.File childFile(String basename) =>
+      fileSystem.file('${delegate.path}/$basename');
+
+  @override
+  fs.Link childLink(String basename) =>
+      fileSystem.link('${delegate.path}/$basename');
+
+  @override
+  Stream<fs.FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) async* {
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+    yield* super.list(recursive: recursive, followLinks: followLinks);
+  }
+}
+
+/// Runs [onOpen] right before opening the delegate file.
+class _BeforeOpenFile extends fs.ForwardingFileSystemEntity<fs.File, io.File>
+    with fs.ForwardingFile {
+  _BeforeOpenFile(this.delegate, this.onOpen, {this.beforeAppend});
+
+  @override
+  final io.File delegate;
+
+  final void Function() onOpen;
+  final Future<void> Function()? beforeAppend;
+
+  @override
+  fs.FileSystem get fileSystem => const LocalFileSystem();
+
+  @override
+  fs.Directory wrapDirectory(io.Directory delegate) =>
+      fileSystem.directory(delegate.path);
+
+  @override
+  fs.File wrapFile(io.File delegate) => fileSystem.file(delegate.path);
+
+  @override
+  fs.Link wrapLink(io.Link delegate) => fileSystem.link(delegate.path);
+
+  @override
+  Future<io.RandomAccessFile> open(
+      {io.FileMode mode = io.FileMode.read}) async {
+    onOpen();
+    final file = await delegate.open(mode: mode);
+    final callback = beforeAppend;
+    return callback != null && mode == io.FileMode.writeOnlyAppend
+        ? _BeforeWriteFile(file, callback)
+        : file;
+  }
+}
+
+final class _BeforeWriteFile with fs.ForwardingRandomAccessFile {
+  _BeforeWriteFile(this.delegate, this.beforeWrite);
+
+  @override
+  final io.RandomAccessFile delegate;
+  final Future<void> Function() beforeWrite;
+
+  @override
+  Future<io.RandomAccessFile> writeFrom(
+    List<int> buffer, [
+    int start = 0,
+    int? end,
+  ]) async {
+    await beforeWrite();
+    return super.writeFrom(buffer, start, end);
+  }
+}
+
+/// Writes through to the delegate, then holds the write open until
+/// [release] completes.
+final class _BlockAfterWriteFile extends fs
+    .ForwardingFileSystemEntity<fs.File, io.File> with fs.ForwardingFile {
+  _BlockAfterWriteFile(this.delegate, this.written, this.release);
+
+  @override
+  final io.File delegate;
+
+  final Completer<void> written;
+  final Completer<void> release;
+
+  @override
+  fs.FileSystem get fileSystem => const LocalFileSystem();
+
+  @override
+  fs.Directory wrapDirectory(io.Directory delegate) =>
+      fileSystem.directory(delegate.path);
+
+  @override
+  fs.File wrapFile(io.File delegate) => fileSystem.file(delegate.path);
+
+  @override
+  fs.Link wrapLink(io.Link delegate) => fileSystem.link(delegate.path);
+
+  @override
+  Future<fs.File> writeAsBytes(
+    List<int> bytes, {
+    io.FileMode mode = io.FileMode.write,
+    bool flush = false,
+  }) async {
+    await delegate.writeAsBytes(bytes, mode: mode, flush: flush);
+    if (!written.isCompleted) written.complete();
+    await release.future;
+    return wrapFile(delegate);
+  }
+}
+
+/// Counts copies and can make [rename] fail, as across file systems.
+final class _MoveTrackingFile extends fs
+    .ForwardingFileSystemEntity<fs.File, io.File> with fs.ForwardingFile {
+  _MoveTrackingFile(
+    this.delegate, {
+    required this.failRename,
+    this.onCopy,
+    this.lastWrittenAt,
+  });
+
+  @override
+  final io.File delegate;
+
+  final bool failRename;
+  final void Function()? onCopy;
+
+  /// Backdates the file before it is moved or copied, as a download whose
+  /// stream stalled after its last write would leave it.
+  final DateTime? lastWrittenAt;
+
+  @override
+  fs.FileSystem get fileSystem => const LocalFileSystem();
+
+  @override
+  fs.Directory wrapDirectory(io.Directory delegate) =>
+      fileSystem.directory(delegate.path);
+
+  @override
+  fs.File wrapFile(io.File delegate) => fileSystem.file(delegate.path);
+
+  @override
+  fs.Link wrapLink(io.Link delegate) => fileSystem.link(delegate.path);
+
+  @override
+  Future<fs.File> rename(String newPath) {
+    if (lastWrittenAt case final at?) delegate.setLastModifiedSync(at);
+    if (failRename) {
+      throw io.FileSystemException('Cross-device link', newPath);
+    }
+    return super.rename(newPath);
+  }
+
+  @override
+  Future<fs.File> copy(String newPath) {
+    if (lastWrittenAt case final at?) delegate.setLastModifiedSync(at);
+    onCopy?.call();
+    return super.copy(newPath);
+  }
+}
+
+/// LRU strategy that counts how often it sorts.
+final class _CountingLruCleanupStrategy extends CleanupStrategy {
+  int calls = 0;
+
+  @override
+  List<MapEntry<String, CacheEntryMetadata>> sortForEviction(
+    List<MapEntry<String, CacheEntryMetadata>> entries,
+  ) {
+    calls++;
+    return const LruCleanupStrategy().sortForEviction(entries);
+  }
 }
 
 /// Adapter with typeId 121 — the exact id reported in issue #12.
@@ -1194,6 +1465,107 @@ void main() {
     });
   });
 
+  // ---- Issue #77: cache directory evicted during init ----
+  //
+  // Android can clear the app cache directory while Hive opens the box, so
+  // opening the .lock file throws PathNotFoundException. The override below
+  // deletes the directory at that exact moment: right before Hive opens the
+  // lock file, after the .hive file is already open.
+
+  group('Regression: cache directory evicted during init (#77)', () {
+    io.File Function(String) evictOnFirstLockFile(io.Directory baseDir) {
+      var evicted = false;
+      return (String p) {
+        // Build the real File outside the override zone to avoid recursion.
+        final file = Zone.root.run(() => io.File(p));
+        if (evicted || !p.endsWith('cached_network_image_cache.lock')) {
+          return file;
+        }
+        return _BeforeOpenFile(file, () {
+          if (evicted) return;
+          evicted = true;
+          io.Directory('${baseDir.path}/cached_network_image_ce')
+              .deleteSync(recursive: true);
+        });
+      };
+    }
+
+    test('recreates the hive directory and opens the box', () async {
+      final customDir = io.Directory.systemTemp.createTempSync('evicted_');
+      addTearDown(() {
+        try {
+          customDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => customDir,
+      );
+
+      await io.IOOverrides.runZoned(
+        () => manager.putFile(
+          'https://example.com/evicted.bin',
+          [1, 2, 3],
+          fileExtension: 'bin',
+        ),
+        createFile: evictOnFirstLockFile(customDir),
+      );
+
+      final cached = await manager.getFileFromCache(
+        'https://example.com/evicted.bin',
+      );
+      expect(cached, isNotNull);
+      expect(
+        io.File(
+          '${customDir.path}/cached_network_image_ce/hive/'
+          'cached_network_image_cache.hive',
+        ).existsSync(),
+        isTrue,
+      );
+
+      await manager.emptyCache();
+      await manager.dispose();
+    });
+
+    test('concurrent callers all succeed after recovery', () async {
+      final customDir =
+          io.Directory.systemTemp.createTempSync('evicted_concurrent_');
+      addTearDown(() {
+        try {
+          customDir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => customDir,
+      );
+
+      await io.IOOverrides.runZoned(
+        () => Future.wait(
+          List.generate(
+            10,
+            (i) => manager.putFile(
+              'https://example.com/evicted-$i.bin',
+              [i],
+              fileExtension: 'bin',
+            ),
+          ),
+        ),
+        createFile: evictOnFirstLockFile(customDir),
+      );
+
+      for (var i = 0; i < 10; i++) {
+        final cached = await manager.getFileFromCache(
+          'https://example.com/evicted-$i.bin',
+        );
+        expect(cached, isNotNull, reason: 'Entry $i should exist');
+      }
+
+      await manager.emptyCache();
+      await manager.dispose();
+    });
+  });
+
   // ---- putFile / getFileFromCache / removeFile / emptyCache ----
 
   group('DefaultCacheManager cache operations', () {
@@ -1305,6 +1677,70 @@ void main() {
 
       expect(await manager.getFileFromCache(url1), isNull);
       expect(await manager.getFileFromCache(url2), isNull);
+    });
+
+    test('getCacheSize sums cached bytes and drops on remove/empty', () async {
+      await manager.emptyCache();
+      expect(await manager.getCacheSize(), 0);
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final url1 = 'https://example.com/size1-$now.bin';
+      final url2 = 'https://example.com/size2-${now + 1}.bin';
+      await manager.putFile(url1, List.filled(10, 1), fileExtension: 'bin');
+      await manager.putFile(url2, List.filled(32, 2), fileExtension: 'bin');
+      expect(await manager.getCacheSize(), 42);
+
+      await manager.removeFile(url1);
+      expect(await manager.getCacheSize(), 32);
+
+      await manager.emptyCache();
+      expect(await manager.getCacheSize(), 0);
+    });
+
+    test('getCacheSize skips entries whose file is gone from disk', () async {
+      await manager.emptyCache();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final gone = await manager.putFile(
+          'https://example.com/size-gone-$now.bin', List.filled(10, 1),
+          fileExtension: 'bin');
+      await manager.putFile(
+          'https://example.com/size-kept-${now + 1}.bin', List.filled(32, 2),
+          fileExtension: 'bin');
+
+      await (gone as io.File).delete();
+
+      expect(await manager.getCacheSize(), 32);
+    });
+
+    test('getCacheSize ignores malformed metadata entries', () async {
+      final customDir = testTempDir.createTempSync('size_malformed_');
+      final first = DefaultCacheManager(
+        cacheDirectoryProvider: () async => customDir,
+      );
+      await first.putFile('https://example.com/size-ok.bin', List.filled(32, 1),
+          fileExtension: 'bin');
+      await first.dispose();
+
+      final rawHive = HiveImpl();
+      final rawBox = await rawHive.openBox<Map>(
+        'cached_network_image_cache',
+        path: '${customDir.path}/cached_network_image_ce/hive',
+      );
+      // Points at a real file but lacks the url/validTill that
+      // CacheEntryMetadata.fromMap requires.
+      io.File('${customDir.path}/cached_network_image_ce/malformed.bin')
+          .writeAsBytesSync(List.filled(7, 0));
+      await rawBox
+          .put('__malformed__', {'relativePath': 'malformed.bin', 'length': 7});
+      await rawBox.close();
+      await rawHive.close();
+
+      final second = DefaultCacheManager(
+        cacheDirectoryProvider: () async => customDir,
+      );
+      addTearDown(second.dispose);
+
+      expect(await second.getCacheSize(), 32);
     });
 
     test('dispose and re-initialize', () async {
@@ -1642,6 +2078,143 @@ void main() {
       expect(receivedAuth, 'Bearer xyz');
     });
 
+    test('recovers when a cached file is evicted before the image is read',
+        () async {
+      var requests = 0;
+      final inner = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient((request) async {
+          requests++;
+          return http.Response.bytes(kTransparentImage, 200);
+        }),
+      );
+      manager = inner;
+
+      const url = 'https://example.com/evicted-before-read.png';
+
+      // Prime the cache so the next load takes the cache-hit path.
+      await inner.getFileStream(url).toList();
+      expect(requests, 1);
+
+      // Reproduce the production interleaving: the eviction sweep deletes the
+      // file after getFileFromCache has handed out the FileInfo but before the
+      // image loader reads it.
+      final evicting = EvictBeforeReadManager(inner);
+
+      final chunkEvents = StreamController<ImageChunkEvent>()
+        ..stream.listen((_) {});
+      final codecs = await io_loader.ImageLoader()
+          .loadImageAsync(
+            url,
+            null,
+            chunkEvents,
+            (ui.ImmutableBuffer buffer,
+                    {ui.TargetImageSizeCallback? getTargetSize}) async =>
+                ui.instantiateImageCodecFromBuffer(buffer),
+            evicting,
+            null,
+            null,
+            null,
+            ImageRenderMethodForWeb.HttpGet,
+            () {},
+          )
+          .toList()
+          .timeout(const Duration(seconds: 10));
+
+      expect(evicting.evictions, 1, reason: 'the race must have been staged');
+      expect(codecs, hasLength(1), reason: 'the image must still decode');
+      expect(requests, 2, reason: 'the refetch must have gone to the network');
+    });
+
+    test('recovers from eviction on the resize path too', () async {
+      var requests = 0;
+      final inner = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient((request) async {
+          requests++;
+          return http.Response.bytes(kTransparentImage, 200);
+        }),
+      );
+      manager = inner;
+
+      const url = 'https://example.com/evicted-resize-path.png';
+
+      await inner.getFileStream(url).toList();
+      expect(requests, 1);
+
+      final evicting = EvictBeforeReadManager(inner);
+
+      final chunkEvents = StreamController<ImageChunkEvent>()
+        ..stream.listen((_) {});
+      final codecs = await io_loader.ImageLoader()
+          .loadImageAsync(
+            url,
+            null,
+            chunkEvents,
+            (ui.ImmutableBuffer buffer,
+                    {ui.TargetImageSizeCallback? getTargetSize}) async =>
+                ui.instantiateImageCodecFromBuffer(buffer),
+            evicting,
+            null,
+            1,
+            null,
+            ImageRenderMethodForWeb.HttpGet,
+            () {},
+          )
+          .toList()
+          .timeout(const Duration(seconds: 10));
+
+      expect(evicting.evictions, 1, reason: 'the race must have been staged');
+      expect(codecs, hasLength(1), reason: 'the image must still decode');
+    });
+
+    test('recovers when an expired cached file is evicted before the read',
+        () async {
+      var requests = 0;
+      final inner = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient((request) async {
+          requests++;
+          return http.Response.bytes(kTransparentImage, 200);
+        }),
+      );
+      manager = inner;
+
+      const url = 'https://example.com/evicted-expired.png';
+
+      // An already-expired entry makes _pushFileToStream emit the stale
+      // FileInfo and then carry on downloading, so the refetch happens while
+      // the first request is still in flight.
+      await inner.putFile(url, kTransparentImage,
+          maxAge: Duration.zero, fileExtension: 'png');
+
+      final evicting = EvictBeforeReadManager(inner);
+
+      final chunkEvents = StreamController<ImageChunkEvent>()
+        ..stream.listen((_) {});
+      final codecs = await io_loader.ImageLoader()
+          .loadImageAsync(
+            url,
+            null,
+            chunkEvents,
+            (ui.ImmutableBuffer buffer,
+                    {ui.TargetImageSizeCallback? getTargetSize}) async =>
+                ui.instantiateImageCodecFromBuffer(buffer),
+            evicting,
+            null,
+            null,
+            null,
+            ImageRenderMethodForWeb.HttpGet,
+            () {},
+          )
+          .toList()
+          .timeout(const Duration(seconds: 10));
+
+      expect(evicting.evictions, 1, reason: 'the race must have been staged');
+      expect(codecs, isNotEmpty, reason: 'the image must still decode');
+      expect(requests, greaterThanOrEqualTo(1));
+
+      // Let any download abandoned by the refetch finish writing.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+
     test('uses key parameter', () async {
       manager = DefaultCacheManager(
         httpClientFactory: () => http_testing.MockClient(
@@ -1652,6 +2225,78 @@ void main() {
       const url = 'https://example.com/key-image.png';
       final events = await manager.getImageFile(url, key: 'my-key').toList();
       expect(events.whereType<FileInfo>().isNotEmpty, isTrue);
+    });
+
+    test('resizes a static webp on disk', () async {
+      manager = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient(
+          (request) async => http.Response.bytes(kStaticWebpImage, 200),
+        ),
+      );
+
+      const url = 'https://example.com/static.webp';
+      final events = await manager.getImageFile(url, maxWidth: 4).toList();
+      final bytes = await events.whereType<FileInfo>().last.file.readAsBytes();
+
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      expect(frame.image.width, 4);
+      frame.image.dispose();
+      codec.dispose();
+    });
+
+    test('keeps an animated webp untouched instead of flattening it', () async {
+      manager = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient(
+          (request) async => http.Response.bytes(kAnimatedWebpImage, 200),
+        ),
+      );
+
+      const url = 'https://example.com/animated.webp';
+      final events = await manager
+          .getImageFile(url, maxWidth: 4)
+          .toList()
+          .timeout(const Duration(seconds: 10));
+      final bytes = await events.whereType<FileInfo>().last.file.readAsBytes();
+
+      expect(bytes, kAnimatedWebpImage);
+    });
+
+    test('keeps an animated png untouched instead of flattening it', () async {
+      manager = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient(
+          (request) async => http.Response.bytes(kAnimatedPngImage, 200),
+        ),
+      );
+
+      const url = 'https://example.com/animated.png';
+      final events = await manager
+          .getImageFile(url, maxWidth: 4)
+          .toList()
+          .timeout(const Duration(seconds: 10));
+      final bytes = await events.whereType<FileInfo>().last.file.readAsBytes();
+
+      expect(bytes, kAnimatedPngImage);
+    });
+
+    test('keeps a file the codec cannot decode untouched', () async {
+      final svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" '
+              'height="8"><rect width="8" height="8"/></svg>'
+          .codeUnits;
+      manager = DefaultCacheManager(
+        httpClientFactory: () => http_testing.MockClient(
+          (request) async => http.Response.bytes(svg, 200),
+        ),
+      );
+
+      const url = 'https://example.com/vector.png';
+      final events = await manager
+          .getImageFile(url, maxWidth: 4)
+          .toList()
+          .timeout(const Duration(seconds: 10));
+      final bytes = await events.whereType<FileInfo>().last.file.readAsBytes();
+
+      expect(bytes, svg);
     });
   });
 
@@ -1695,6 +2340,657 @@ void main() {
   // ---- _cleanupOldFiles tests ----
 
   group('DefaultCacheManager._cleanupOldFiles', () {
+    test('does not evict an entry that was just served to a caller', () async {
+      final dir = io.Directory.systemTemp.createTempSync('evict_guard_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        maxNrOfCacheObjects: 2,
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      final createdAt = DateTime.utc(2026, 1, 1);
+      await withClock(Clock.fixed(createdAt), () async {
+        // TtlCleanupStrategy evicts the earliest validTill first, so 'soonest'
+        // is the natural victim.
+        await manager.putFile('https://example.com/a.png', [1],
+            key: 'soonest', maxAge: const Duration(hours: 1));
+        await manager.putFile('https://example.com/b.png', [2],
+            key: 'middle', maxAge: const Duration(hours: 2));
+        await manager.putFile('https://example.com/c.png', [3],
+            key: 'latest', maxAge: const Duration(hours: 3));
+      });
+
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+        () async {
+          // Serving it hands a file path to a caller that has not read it yet.
+          expect(await manager.getFileFromCache('soonest'), isNotNull);
+          await manager.debugRunCleanup();
+        },
+      );
+
+      expect(await manager.getFileFromCache('soonest'), isNotNull,
+          reason: 'an entry just handed out must not be evicted');
+      expect(await manager.getFileFromCache('middle'), isNull,
+          reason: 'the next eligible entry is evicted instead');
+      expect(await manager.getFileFromCache('latest'), isNotNull);
+    });
+
+    test('served-entry bookkeeping keeps live entries and clears on dispose',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('served_bound_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        maxNrOfCacheObjects: 1000,
+        cacheDirectoryProvider: () async => dir,
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      for (var i = 0; i < 200; i++) {
+        await manager.putFile('https://example.com/$i.png', [i], key: 'k$i');
+        expect(await manager.getFileFromCache('k$i'), isNotNull);
+      }
+
+      // Everything here was served inside the grace period, so nothing can be
+      // dropped yet; the point is that the sweep runs and the map cannot grow
+      // without ever being revisited.
+      expect(manager.debugRecentlyServedCount, 200);
+
+      await manager.dispose();
+      expect(manager.debugRecentlyServedCount, 0);
+    });
+
+    test('allows temporary overflow until putFile handoff protection expires',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('evict_plain_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+
+      final manager = DefaultCacheManager(
+        maxNrOfCacheObjects: 2,
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      final createdAt = DateTime.utc(2026, 1, 1);
+      await withClock(Clock.fixed(createdAt), () async {
+        await manager.putFile('https://example.com/a.png', [1],
+            key: 'soonest', maxAge: const Duration(hours: 1));
+        await manager.putFile('https://example.com/b.png', [2],
+            key: 'middle', maxAge: const Duration(hours: 2));
+        await manager.putFile('https://example.com/c.png', [3],
+            key: 'latest', maxAge: const Duration(hours: 3));
+        await manager.debugRunCleanup();
+        expect(await manager.getFileFromCache('soonest'), isNotNull);
+        expect(await manager.getFileFromCache('middle'), isNotNull);
+        expect(await manager.getFileFromCache('latest'), isNotNull);
+      });
+
+      await withClock(
+        Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+        manager.debugRunCleanup,
+      );
+
+      expect(await manager.getFileFromCache('soonest'), isNull);
+      expect(await manager.getFileFromCache('middle'), isNotNull);
+      expect(await manager.getFileFromCache('latest'), isNotNull);
+    });
+
+    test('re-download protects the replacement file before metadata is stored',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('redownload_guard_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final storeGate = _BlockingStoreInterceptor();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 0,
+        cacheInterceptors: [storeGate],
+        httpClientFactory: () => http_testing.MockClient(
+          (_) async => http.Response.bytes([2], 200),
+        ),
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/replacement.bin';
+      final createdAt = DateTime.utc(2026, 1, 1);
+      await withClock(
+        Clock.fixed(createdAt),
+        () => manager.putFile(
+          url,
+          [1],
+          key: 'replacement',
+          fileExtension: 'bin',
+          maxAge: Duration.zero,
+        ),
+      );
+
+      var now = createdAt.add(const Duration(seconds: 31));
+      await withClock(
+        Clock(() => now),
+        () async {
+          final responses =
+              manager.getFileStream(url, key: 'replacement').toList();
+          await storeGate.entered.future;
+          now = now.add(const Duration(seconds: 31));
+          await manager.debugRunCleanup();
+          storeGate.release();
+
+          final online = (await responses)
+              .whereType<FileInfo>()
+              .lastWhere((info) => info.source == FileSource.Online);
+          expect(await online.file.readAsBytes(), [2]);
+        },
+      );
+
+      final cached = await manager.getFileFromCache('replacement');
+      expect(await cached!.file.readAsBytes(), [2]);
+    });
+
+    test('pending refresh keeps a committed file at a different path readable',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('refresh_old_path_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final storeGate = _BlockingStoreInterceptor();
+      addTearDown(storeGate.release);
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        cacheInterceptors: [storeGate],
+        httpClientFactory: () => http_testing.MockClient(
+          (_) async => http.Response.bytes([2], 200),
+        ),
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/refresh.bin';
+      await manager.putFile(
+        url,
+        [1],
+        key: 'refresh',
+        fileExtension: 'file',
+        maxAge: Duration.zero,
+      );
+
+      final responses = manager.getFileStream(url, key: 'refresh').toList();
+      await storeGate.entered.future;
+      final committed = await manager.getFileFromCache('refresh');
+      expect(await committed!.file.readAsBytes(), [1]);
+
+      storeGate.release();
+      final online = (await responses)
+          .whereType<FileInfo>()
+          .lastWhere((info) => info.source == FileSource.Online);
+      expect(await online.file.readAsBytes(), [2]);
+    });
+
+    test('orphan cleanup preserves a cache-miss file while store is pending',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('pending_orphan_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final storeGate = _BlockingStoreInterceptor();
+      addTearDown(storeGate.release);
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        cacheInterceptors: [storeGate],
+        httpClientFactory: () => http_testing.MockClient(
+          (_) async => http.Response.bytes([2], 200),
+        ),
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      final now = DateTime.utc(2026, 1, 1);
+      await withClock(Clock.fixed(now), () async {
+        final responses = manager
+            .getFileStream('https://example.com/cache-miss.bin', key: 'miss')
+            .toList();
+        await storeGate.entered.future;
+
+        final cacheDirectory =
+            io.Directory('${dir.path}/cached_network_image_ce');
+        final pendingFile = cacheDirectory
+            .listSync()
+            .whereType<io.File>()
+            .singleWhere((file) => file.path.endsWith('.bin'));
+        pendingFile.setLastModifiedSync(
+          now.subtract(const Duration(minutes: 10)),
+        );
+
+        await manager.debugRunCleanup();
+        expect(pendingFile.existsSync(), isTrue);
+
+        storeGate.release();
+        final online = (await responses).whereType<FileInfo>().last;
+        expect(await online.file.readAsBytes(), [2]);
+      });
+    });
+
+    test('capacity cleanup includes entries stored during the orphan scan',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('capacity_refresh_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 2,
+      );
+      addTearDown(() async {
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final scanStarted = Completer<void>();
+      final releaseScan = Completer<void>();
+      addTearDown(() {
+        if (!releaseScan.isCompleted) releaseScan.complete();
+      });
+      final cachePath = path.join(dir.path, 'cached_network_image_ce');
+      final createdAt = DateTime.utc(2026, 1, 1);
+
+      await withClock(Clock.fixed(createdAt), () async {
+        await manager.putFile('https://example.com/old-1.bin', [1],
+            key: 'old-1', fileExtension: 'bin');
+        await manager.putFile('https://example.com/old-2.bin', [2],
+            key: 'old-2', fileExtension: 'bin');
+      });
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+          () async {
+            final cleanup = manager.debugRunCleanup();
+            await scanStarted.future;
+            final newFile = await manager.putFile(
+              'https://example.com/new.bin',
+              [3],
+              key: 'new',
+              fileExtension: 'bin',
+            );
+            newFile.setLastModifiedSync(
+              createdAt.subtract(const Duration(minutes: 10)),
+            );
+            releaseScan.complete();
+            await cleanup;
+          },
+        ),
+        createDirectory: (directoryPath) {
+          final directory = Zone.root.run(() => io.Directory(directoryPath));
+          if (directoryPath != cachePath) return directory;
+          return _BlockingListDirectory(
+            directory,
+            scanStarted,
+            releaseScan,
+          );
+        },
+      );
+
+      expect(await manager.getFileFromCache('new'), isNotNull);
+      final oldEntries = [
+        await manager.getFileFromCache('old-1'),
+        await manager.getFileFromCache('old-2'),
+      ];
+      expect(oldEntries.whereType<FileInfo>(), hasLength(1));
+    });
+
+    test(
+        'orphan cleanup keeps a previous file when a metadata write rolls back',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('orphan_rollback_');
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(() async {
+        await manager.dispose();
+        dir.deleteSync(recursive: true);
+      });
+      final cachePath = path.join(dir.path, 'cached_network_image_ce');
+      final writeStarted = Completer<void>();
+      final rejectWrite = Completer<void>();
+      final scanStarted = Completer<void>();
+      final releaseScan = Completer<void>();
+      var failNextWrite = false;
+      var pauseScan = false;
+
+      await io.IOOverrides.runZoned(
+        () async {
+          const url = 'https://example.com/rollback';
+          final old = await manager.putFile(url, [1], fileExtension: 'png');
+          old.setLastModifiedSync(
+            DateTime.now().subtract(const Duration(hours: 1)),
+          );
+          failNextWrite = true;
+          final failedWrite = expectLater(
+            manager.putFile(url, [2], fileExtension: 'bin'),
+            throwsStateError,
+          );
+          await writeStarted.future;
+          try {
+            await manager.debugRunCleanup();
+            expect(await old.exists(), isTrue);
+
+            pauseScan = true;
+            final cleanup = manager.debugRunCleanup();
+            await scanStarted.future;
+            rejectWrite.complete();
+            await failedWrite;
+            releaseScan.complete();
+            await cleanup;
+          } finally {
+            if (!rejectWrite.isCompleted) rejectWrite.complete();
+            if (!releaseScan.isCompleted) releaseScan.complete();
+            await failedWrite;
+          }
+          final cached = await manager.getFileFromCache(url);
+          expect(await cached!.file.readAsBytes(), [1]);
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (path.extension(filePath) != '.hive') return file;
+          return _BeforeOpenFile(file, () {}, beforeAppend: () async {
+            if (!failNextWrite) return;
+            failNextWrite = false;
+            writeStarted.complete();
+            await rejectWrite.future;
+            throw StateError('metadata write failed');
+          });
+        },
+        createDirectory: (directoryPath) {
+          final directory = Zone.root.run(() => io.Directory(directoryPath));
+          if (!pauseScan || directoryPath != cachePath) return directory;
+          return _BlockingListDirectory(directory, scanStarted, releaseScan);
+        },
+      );
+    });
+
+    test('capacity cleanup reorders candidates changed during eviction',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('capacity_reorder_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 66,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final createdAt = DateTime.utc(2026, 1, 1);
+      String? blockedPath;
+
+      await withClock(Clock.fixed(createdAt), () async {
+        blockedPath = (await manager.putFile(
+          'https://example.com/a.bin',
+          [1],
+          key: 'a',
+          fileExtension: 'bin',
+          maxAge: const Duration(hours: 1),
+        ))
+            .path;
+        await manager.putFile('https://example.com/b.bin', [2],
+            key: 'b', fileExtension: 'bin', maxAge: const Duration(hours: 2));
+        await manager.putFile('https://example.com/c.bin', [3],
+            key: 'c', fileExtension: 'bin', maxAge: const Duration(hours: 3));
+        for (var i = 0; i < 65; i++) {
+          await manager.putFile(
+            'https://example.com/extra-$i.bin',
+            [i],
+            key: 'extra-$i',
+            fileExtension: 'bin',
+            maxAge: const Duration(hours: 10),
+          );
+        }
+      });
+
+      var now = createdAt.add(const Duration(seconds: 31));
+      await io.IOOverrides.runZoned(
+        () => withClock(Clock(() => now), () async {
+          final cleanup = manager.startCleanup();
+          await deleteStarted.future;
+
+          expect(await manager.getFileFromCache('b'), isNotNull);
+          now = now.add(const Duration(seconds: 31));
+          for (var i = 0; i < 65; i++) {
+            expect(await manager.getFileFromCache('extra-$i'), isNotNull);
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+
+          releaseDelete.complete();
+          await cleanup;
+        }),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNull);
+      expect(await manager.getFileFromCache('c'), isNotNull);
+    });
+
+    test('capacity cleanup stops when a concurrent removal reaches the limit',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('capacity_live_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxNrOfCacheObjects: 2,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      String? blockedPath;
+      final createdAt = DateTime.utc(2026, 1, 1);
+      await withClock(Clock.fixed(createdAt), () async {
+        for (final (index, key) in ['a', 'b', 'c', 'd'].indexed) {
+          final file = await manager.putFile(
+            'https://example.com/$key.bin',
+            [key.codeUnitAt(0)],
+            key: key,
+            fileExtension: 'bin',
+            maxAge: Duration(days: index + 1),
+          );
+          if (key == 'a') blockedPath = file.path;
+        }
+      });
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+          () async {
+            final cleanup = manager.debugRunCleanup();
+            await deleteStarted.future;
+            final removeEvicted = manager.removeFile('a');
+            final removalDone = expectLater(removeEvicted, completes);
+            await manager.removeFile('d');
+            releaseDelete.complete();
+            await cleanup;
+            await removalDone;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
+      expect(await manager.getFileFromCache('c'), isNotNull);
+      expect(await manager.getFileFromCache('d'), isNull);
+    });
+
+    test('reads miss and writes wait while an entry is being evicted',
+        () async {
+      final dir = io.Directory.systemTemp.createTempSync('eviction_guard_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      final replacementIoStarted = Completer<void>();
+      var watchReplacementIo = false;
+      String? blockedPath;
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      await io.IOOverrides.runZoned(
+        () async {
+          final createdAt = DateTime.utc(2026, 1, 1);
+          final stored = await withClock(
+            Clock.fixed(createdAt),
+            () => manager.putFile(
+              'https://example.com/evicting.bin',
+              [1],
+              key: 'evicting',
+              maxAge: Duration.zero,
+            ),
+          );
+          blockedPath = stored.path;
+
+          await withClock(
+            Clock.fixed(createdAt.add(const Duration(seconds: 31))),
+            () async {
+              final cleanup = manager.debugRunCleanup();
+              await deleteStarted.future;
+
+              expect(await manager.getFileFromCache('evicting'), isNull);
+
+              watchReplacementIo = true;
+              final write = manager
+                  .putFile(
+                    'https://example.com/evicting.bin',
+                    [2],
+                    key: 'evicting',
+                  )
+                  .then<_FileWriteResult>(
+                    (file) => (file: file, error: null, stackTrace: null),
+                    onError: (Object error, StackTrace stackTrace) => (
+                      file: null,
+                      error: error,
+                      stackTrace: stackTrace,
+                    ),
+                  );
+              await Future<void>.delayed(Duration.zero);
+              expect(replacementIoStarted.isCompleted, isFalse);
+
+              releaseDelete.complete();
+              await cleanup;
+              final writeResult = await write;
+              final error = writeResult.error;
+              if (error != null) {
+                Error.throwWithStackTrace(error, writeResult.stackTrace!);
+              }
+              final replacement = writeResult.file!;
+              expect(replacementIoStarted.isCompleted, isTrue);
+              expect(await replacement.readAsBytes(), [2]);
+            },
+          );
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+        createDirectory: (directoryPath) {
+          if (watchReplacementIo && !replacementIoStarted.isCompleted) {
+            replacementIoStarted.complete();
+          }
+          return Zone.root.run(() => io.Directory(directoryPath));
+        },
+      );
+
+      expect(await manager.getFileFromCache('evicting'), isNotNull);
+    });
+
     test('removes expired entries during initialization', () async {
       // First, put an entry with zero stale period
       final manager1 = DefaultCacheManager(
@@ -2195,6 +3491,7 @@ void main() {
       // Step 1: Add 5 entries with comfortably-future expiry
       final manager1 = DefaultCacheManager(
         cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const LruCleanupStrategy(),
       );
@@ -2265,6 +3562,7 @@ void main() {
       // 'ttl-c' and 'ttl-d' have the longest TTL and should survive.
       final manager1 = DefaultCacheManager(
         cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const TtlCleanupStrategy(),
       );
@@ -2403,6 +3701,505 @@ void main() {
 
       await manager.emptyCache();
       await manager.dispose();
+    });
+  });
+  group('DefaultCacheManager byte limit races', () {
+    io.Directory tempDir(String prefix) {
+      final dir = io.Directory.systemTemp.createTempSync(prefix);
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      return dir;
+    }
+
+    test('a store finishing after dispose starts no byte pass', () async {
+      final dir = tempDir('byte_limit_dispose_store_');
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      final blockedPath = (await withClock(
+        Clock.fixed(t0),
+        () => manager.putFile('https://example.com/a.bin', List.filled(40, 0),
+            key: 'a', fileExtension: 'bin'),
+      ))
+          .path;
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(seconds: 31))),
+          () async {
+            final storeB = manager.putFile(
+                'https://example.com/b.bin', List.filled(40, 0),
+                key: 'b', fileExtension: 'bin');
+            await deleteStarted.future;
+            await storeB;
+            expect(strategy.calls, 1);
+
+            final disposing = manager.dispose();
+            await manager.putFile(
+                'https://example.com/c.bin', List.filled(40, 0),
+                key: 'c', fileExtension: 'bin');
+            releaseDelete.complete();
+            await disposing;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(strategy.calls, 1);
+    });
+
+    test('a byte pass queued before dispose does not restart after it',
+        () async {
+      final dir = tempDir('byte_limit_dispose_queued_');
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      final blockedPath = (await withClock(
+        Clock.fixed(t0),
+        () => manager.putFile('https://example.com/a.bin', List.filled(40, 0),
+            key: 'a', fileExtension: 'bin'),
+      ))
+          .path;
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(seconds: 31))),
+          () async {
+            final storeB = manager.putFile(
+                'https://example.com/b.bin', List.filled(40, 0),
+                key: 'b', fileExtension: 'bin');
+            await deleteStarted.future;
+            await storeB;
+            // Queues another byte pass behind the one in flight.
+            await manager.putFile(
+                'https://example.com/c.bin', List.filled(40, 0),
+                key: 'c', fileExtension: 'bin');
+            expect(strategy.calls, 1);
+
+            final disposing = manager.dispose();
+            releaseDelete.complete();
+            await disposing;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(strategy.calls, 1);
+    });
+
+    test('an initialization finishing during dispose does not evict by bytes',
+        () async {
+      final dir = tempDir('byte_limit_dispose_init_');
+      final writer = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      await writer.putFile('https://example.com/a.bin', List.filled(60, 0),
+          key: 'a', fileExtension: 'bin');
+      await writer.dispose();
+
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(manager.dispose);
+
+      unawaited(manager.getFileFromCache('missing'));
+      await manager.dispose();
+
+      expect(strategy.calls, 0);
+      final reader = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(reader.dispose);
+      expect(await reader.getFileFromCache('a'), isNotNull);
+    });
+
+    test('a full sweep running at dispose does not evict by bytes', () async {
+      final dir = tempDir('byte_limit_dispose_sweep_');
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      final expiredPath = (await withClock(
+        Clock.fixed(t0),
+        () => manager.putFile('https://example.com/x.bin', List.filled(10, 0),
+            key: 'x', fileExtension: 'bin', maxAge: const Duration(seconds: 1)),
+      ))
+          .path;
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(hours: 1))),
+          () async {
+            // The sweep blocks deleting the expired x.
+            final sweep = manager.startCleanup();
+            await deleteStarted.future;
+            // Over the limit: asks the sweep in flight to run again.
+            for (final key in ['a', 'b']) {
+              await manager.putFile(
+                  'https://example.com/$key.bin', List.filled(30, 0),
+                  key: key, fileExtension: 'bin');
+            }
+            final disposing = manager.dispose();
+            releaseDelete.complete();
+            await sweep;
+            await disposing;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != expiredPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(strategy.calls, 0);
+    });
+
+    test('byte eviction stops when a concurrent removal reaches the limit',
+        () async {
+      final dir = tempDir('byte_limit_live_');
+      final writer = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      String? blockedPath;
+      final t0 = DateTime.utc(2026, 1, 1);
+      for (final (index, key) in ['a', 'b', 'c', 'd'].indexed) {
+        final file = await withClock(
+          Clock.fixed(t0.add(Duration(minutes: index))),
+          () => writer.putFile(
+            'https://example.com/$key.bin',
+            List.filled(10, 0),
+            key: key,
+            fileExtension: 'bin',
+          ),
+        );
+        if (key == 'a') blockedPath = file.path;
+      }
+      await writer.dispose();
+
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 25,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(hours: 1))),
+          () async {
+            final cleanup = manager.debugRunCleanup();
+            await deleteStarted.future;
+            await manager.removeFile('d');
+            releaseDelete.complete();
+            await cleanup;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
+      expect(await manager.getFileFromCache('c'), isNotNull);
+    });
+
+    test('an oversized putFile keeps a concurrent download of the key',
+        () async {
+      final dir = tempDir('oversized_vs_download_');
+      final storeGate = _BlockingStoreInterceptor();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 10,
+        cacheInterceptors: [storeGate],
+        httpClientFactory: () => http_testing.MockClient(
+          (_) async => http.Response.bytes([2], 200),
+        ),
+      );
+      addTearDown(() async {
+        storeGate.release();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/raced.bin';
+      await manager.putFile(
+        url,
+        [1],
+        fileExtension: 'bin',
+        maxAge: Duration.zero,
+      );
+
+      final responses = manager.getFileStream(url).toList();
+      await storeGate.entered.future;
+      final oversized =
+          await manager.putFile(url, List.filled(20, 0), fileExtension: 'bin');
+      addTearDown(() {
+        try {
+          io.File(oversized.path).deleteSync();
+        } on Object catch (_) {}
+      });
+      storeGate.release();
+
+      final online = (await responses)
+          .whereType<FileInfo>()
+          .lastWhere((info) => info.source == FileSource.Online);
+      expect(await online.file.readAsBytes(), [2]);
+    });
+
+    test('an oversized putFile keeps a concurrent putFile of the key',
+        () async {
+      final dir = tempDir('oversized_vs_put_');
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 10,
+      );
+      final written = Completer<void>();
+      final releaseWrite = Completer<void>();
+      addTearDown(() async {
+        if (!releaseWrite.isCompleted) releaseWrite.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/raced-put.bin';
+      final cachedPath =
+          (await manager.putFile(url, [1], fileExtension: 'bin')).path;
+
+      final normal = await io.IOOverrides.runZoned(
+        () async {
+          final normalStore = manager.putFile(url, [2], fileExtension: 'bin');
+          await written.future;
+          final oversized = await manager.putFile(url, List.filled(20, 0),
+              fileExtension: 'bin');
+          addTearDown(() {
+            try {
+              io.File(oversized.path).deleteSync();
+            } on Object catch (_) {}
+          });
+          releaseWrite.complete();
+          return normalStore;
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != cachedPath || written.isCompleted) return file;
+          return _BlockAfterWriteFile(file, written, releaseWrite);
+        },
+      );
+
+      expect(await normal.readAsBytes(), [2]);
+      final cached = await manager.getFileFromCache(url);
+      expect(await cached!.file.readAsBytes(), [2]);
+    });
+
+    test(
+        'an oversized putFile keeps metadata a concurrent store of another '
+        'extension wrote', () async {
+      final dir = tempDir('oversized_vs_ext_');
+      final pngWritten = Completer<void>();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 10,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/raced-ext';
+      final oldPath =
+          (await manager.putFile(url, [1], fileExtension: 'jpg')).path;
+
+      await io.IOOverrides.runZoned(
+        () async {
+          final oversized =
+              manager.putFile(url, List.filled(20, 0), fileExtension: 'jpg');
+          await deleteStarted.future;
+          // Waits on the old path's deletion before replacing the metadata.
+          final normal = manager.putFile(url, [2], fileExtension: 'png');
+          await pngWritten.future;
+          // No I/O runs between the write and that wait, so one event-loop
+          // turn lets the store reach it.
+          await Future<void>.delayed(Duration.zero);
+          releaseDelete.complete();
+          await normal;
+          final delivered = await oversized;
+          addTearDown(() {
+            try {
+              io.File(delivered.path).deleteSync();
+            } on Object catch (_) {}
+          });
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath.endsWith('.png') && !pngWritten.isCompleted) {
+            return _BlockAfterWriteFile(
+                file, pngWritten, Completer()..complete());
+          }
+          if (filePath != oldPath || deleteStarted.isCompleted) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      final cached = await manager.getFileFromCache(url);
+      expect(cached, isNotNull);
+      expect(await cached!.file.readAsBytes(), [2]);
+    });
+  });
+  group('DefaultCacheManager oversized downloads', () {
+    Future<(FileInfo, int)> download({
+      required bool failRename,
+      DateTime? lastWrittenAt,
+    }) async {
+      final dir = io.Directory.systemTemp.createTempSync('oversized_move_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } on Object catch (_) {}
+      });
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 10,
+        httpClientFactory: () => http_testing.MockClient(
+          (_) async => http.Response.bytes(List.filled(20, 7), 200),
+        ),
+      );
+      addTearDown(manager.dispose);
+      var copies = 0;
+      final info = await io.IOOverrides.runZoned(
+        () => manager
+            .getFileStream('https://example.com/large.bin')
+            .where((response) => response is FileInfo)
+            .cast<FileInfo>()
+            .last,
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (!filePath.endsWith('.tmp')) return file;
+          return _MoveTrackingFile(
+            file,
+            failRename: failRename,
+            onCopy: () => copies++,
+            lastWrittenAt: lastWrittenAt,
+          );
+        },
+      );
+      addTearDown(() {
+        try {
+          io.File(info.file.path).deleteSync();
+        } on Object catch (_) {}
+      });
+      expect(
+          dir.listSync(recursive: true).where((e) => e.path.endsWith('.tmp')),
+          isEmpty);
+      // A full sweep prunes no-cache files by modification time.
+      if (lastWrittenAt != null) await manager.debugRunCleanup();
+      return (info, copies);
+    }
+
+    test('moves the downloaded file instead of copying it', () async {
+      final (info, copies) = await download(failRename: false);
+
+      expect(await info.file.readAsBytes(), List.filled(20, 7));
+      expect(copies, 0);
+    });
+
+    test('copies the downloaded file when it cannot be moved', () async {
+      final (info, copies) = await download(failRename: true);
+
+      expect(await info.file.readAsBytes(), List.filled(20, 7));
+      expect(copies, 1);
+    });
+
+    test('a moved file is not pruned for a stale last write', () async {
+      final (info, _) = await download(
+        failRename: false,
+        lastWrittenAt: DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+
+      expect(await info.file.exists(), isTrue);
+    });
+
+    test('a copied file is not pruned for a stale last write', () async {
+      final (info, copies) = await download(
+        failRename: true,
+        lastWrittenAt: DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+
+      expect(copies, 1);
+      expect(await info.file.exists(), isTrue);
     });
   });
 }
